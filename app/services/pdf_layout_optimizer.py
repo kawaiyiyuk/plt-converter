@@ -30,7 +30,7 @@ DEDUP_TOLERANCE_PT = 0.8
 MATCH_TOLERANCE_PT = 2.0
 MAX_GRID_SIZE = 24
 DEFAULT_MAX_BLANK_CELLS = 8
-PDF_LAYOUT_ALGORITHM_VERSION = '4-asymmetric-selection-blank8-visible-clips'
+PDF_LAYOUT_ALGORITHM_VERSION = '5-workbench-frame-evidence'
 DEFAULT_MAX_CROP_MM = 15.0
 DEFAULT_CROP_STEP_MM = 0.1
 
@@ -59,7 +59,7 @@ def normalize_pdf_page_indexes(page_indexes, page_count):
     return sorted(page_indexes)
 
 
-def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None):
+def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common_frame=None):
     """Analyze a vector PDF and return the strongest page-layout suggestion."""
     fitz = load_fitz()
     document = open_pdf_document(source, fitz)
@@ -98,6 +98,55 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None):
         return _insufficient_suggestion('没有检测到可用于拼接判断的矢量线条')
 
     width, height = page_sizes[0]
+    maximum_blank_cells = effective_pdf_layout_max_blank_cells()
+    best = None
+    if common_frame:
+        segments_by_page = without_frame_sides(segments_by_page, width, height, common_frame)
+        signatures = build_edge_signatures(segments_by_page, width, height, common_frame)
+        measured = choose_best_layout(signatures, len(selected_indexes), maximum_blank_cells)
+        if measured['confidence'] == 'high':
+            best, margins = measured, common_frame
+    if best is None:
+        # A printed frame can surround an unrelated diagram. Other crops still
+        # compete on the original evidence, with the rectangle itself excluded.
+        best, margins = search_crop_candidates(
+            segments_by_page, width, height, frame_crops, maximum_blank_cells,
+        )
+    best['page_slots'] = [selected_indexes[index] if index is not None else None
+                          for index in best['page_slots']]
+    best.update({
+        'crop_margins_mm': margins,
+        'preserve_outer_edges': True,
+        # Seam geometry determines connectivity, but not an absolute garment "up" direction.
+        # Zero degrees keeps the source-page orientation and remains user-adjustable afterwards.
+        'output_rotation': 0,
+        'rotation_basis': 'source_pages',
+        'source': 'vector_seams',
+    })
+    if best['confidence'] == 'low':
+        best['reason'] = (
+            '空白格隔断了可连续的纸样接缝，建议保留当前排版并手动调整'
+            if best.get('blank_seam_conflict')
+            else '检测到多个同样合理的拼版，无法可靠判断行列，请保留当前排版并手动调整'
+            if best.get('layout_ambiguous')
+            else '可匹配的跨页矢量接缝不足，建议保留当前排版并手动调整'
+        )
+    return best
+
+
+def without_frame_sides(pages, width, height, margins):
+    left, top = margins['left'] * MM_TO_PT, margins['top'] * MM_TO_PT
+    right, bottom = width - margins['right'] * MM_TO_PT, height - margins['bottom'] * MM_TO_PT
+    def point(x, y):
+        return (round(x, 4), round(y, 4))
+    corners = [point(left, top), point(right, top), point(right, bottom), point(left, bottom)]
+    sides = set(zip(corners, corners[1:] + corners[:1]))
+    sides.update((end, start) for start, end in list(sides))
+    return [[(a, b) for a, b in segments if (point(*a), point(*b)) not in sides]
+            for segments in pages]
+
+
+def search_crop_candidates(segments_by_page, width, height, frame_crops, maximum_blank_cells):
     maximum_crop = min(
         _positive_float_env('PDF_LAYOUT_OPTIMIZER_MAX_CROP_MM', DEFAULT_MAX_CROP_MM),
         max(width / MM_TO_PT / 2 - 1, 0),
@@ -105,7 +154,7 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None):
     )
     step = _positive_float_env('PDF_LAYOUT_OPTIMIZER_CROP_STEP_MM', DEFAULT_CROP_STEP_MM)
     crop_values = [round(index * step, 6) for index in range(int(maximum_crop / step) + 1)]
-    maximum_blank_cells = effective_pdf_layout_max_blank_cells()
+
 
     coarse = []
     signatures_by_crop = {}
@@ -159,26 +208,7 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None):
         key=lambda result: (_rank_result(result), -sum(result['crop_mm'])),
     )
     margins = dict(zip(EDGE_NAMES, best.pop('crop_mm')))
-    best['page_slots'] = [selected_indexes[index] if index is not None else None
-                          for index in best['page_slots']]
-    best.update({
-        'crop_margins_mm': margins,
-        'preserve_outer_edges': True,
-        # Seam geometry determines connectivity, but not an absolute garment "up" direction.
-        # Zero degrees keeps the source-page orientation and remains user-adjustable afterwards.
-        'output_rotation': 0,
-        'rotation_basis': 'source_pages',
-        'source': 'vector_seams',
-    })
-    if best['confidence'] == 'low':
-        best['reason'] = (
-            '空白格隔断了可连续的纸样接缝，建议保留当前排版并手动调整'
-            if best.get('blank_seam_conflict')
-            else '检测到多个同样合理的拼版，无法可靠判断行列，请保留当前排版并手动调整'
-            if best.get('layout_ambiguous')
-            else '可匹配的跨页矢量接缝不足，建议保留当前排版并手动调整'
-        )
-    return best
+    return best, margins
 
 
 def choose_best_layout(
@@ -666,22 +696,34 @@ def _extract_vector_segments(document, fitz, ignore_internal_guides=False, ignor
         page = document.load_page(page_index)
         sizes.append((float(page.rect.width), float(page.rect.height)))
         rotation_matrix = getattr(page, 'rotation_matrix', None)
-        segments = []
-        drawings = native_clip_drawings(page)
+        segments = {}
+        seen_items = set()
+        read_drawings = getattr(page, 'get_cdrawings', page.get_drawings)
+        drawings = native_clip_drawings(page, read_drawings)
         for drawing, visible_crop in iter_native_clipped_drawings(page, drawings, fitz, page.rect):
             if ignore_internal_guides and is_internal_guide_drawing(drawing):
                 continue
             color = drawing.get('color')
             if color is None:
                 continue
+            clip_key = tuple(visible_crop)
+            red_guide = ignore_crop_guides and _is_red_stroke(color)
             for item in drawing.get('items', []):
+                # Repeated geometry in the same clip contributes exactly the same
+                # intersections. Keep guide eligibility in the key.
+                key = (item, clip_key, red_guide)
+                if key in seen_items:
+                    continue
+                if len(seen_items) >= 16384:
+                    seen_items.clear()
+                seen_items.add(key)
                 points = drawing_item_points(item, fitz)
                 if rotation_matrix is not None:
                     points = [point * rotation_matrix for point in points]
                 for start, end in itertools.pairwise(points):
                     # Preserve guide classification on the original segment:
                     # clipping a diagonal to a tiny span must not turn it into a guide.
-                    if ignore_crop_guides and _is_red_crop_guide_segment(
+                    if red_guide and _is_red_crop_guide_segment(
                         (start.x, start.y), (end.x, end.y), color,
                         float(page.rect.width), float(page.rect.height),
                     ):
@@ -689,11 +731,9 @@ def _extract_vector_segments(document, fitz, ignore_internal_guides=False, ignor
                     for visible_points in clip_page_polyline(
                         [start, end], page.rect.width, page.rect.height, fitz, visible_crop,
                     ):
-                        segments.extend(
-                            ((float(first.x), float(first.y)), (float(second.x), float(second.y)))
-                            for first, second in itertools.pairwise(visible_points)
-                        )
-        pages.append(segments)
+                        for first, second in itertools.pairwise(visible_points):
+                            segments[((first.x, first.y), (second.x, second.y))] = None
+        pages.append(list(segments))
     return sizes, pages
 
 
@@ -710,10 +750,8 @@ def _extract_crop_candidates(document, fitz, page_indexes):
     for index in page_indexes:
         page = document.load_page(index)
         width, height = float(page.rect.width), float(page.rect.height)
-        try:
-            drawings = page.get_drawings(extended=True)
-        except TypeError:
-            drawings = page.get_drawings()
+        read_drawings = getattr(page, 'get_cdrawings', page.get_drawings)
+        drawings = native_clip_drawings(page, read_drawings)
         for drawing in drawings:
             is_clip = drawing.get('type') == 'clip'
             rectangles = [drawing.get('scissor')] if is_clip else [

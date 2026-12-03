@@ -424,6 +424,13 @@ def download_pdf(job_id):
     return send_file(output_path, mimetype='application/pdf', as_attachment=True, download_name=filename, max_age=0)
 
 
+@pdf_bp.get('/preview/limits')
+def pdf_preview_limits():
+    response = jsonify({'max_upload_bytes': int(current_app.config['PLT_MAX_UPLOAD_BYTES'])})
+    response.cache_control.no_store = True
+    return response
+
+
 @pdf_bp.post('/preview')
 def preview_pdf():
     uploaded = request.files.get('file')
@@ -458,7 +465,7 @@ def preview_image(preview_id, page_index):
     image_path = Path(record.get('input_path', '')).parent / 'previews' / f'{preview_id}-{page_index}.png'
     if not image_path.exists():
         return jsonify({'error': '预览图不存在'}), 404
-    if record.get('output_version') != JOB_OUTPUT_VERSIONS['pdf_preview']:
+    if record.get('output_version') not in {JOB_OUTPUT_VERSIONS['pdf_preview'], '5-cover-suggestion'}:
         # Open clients can still poll jobs generated before transparent thumbnails.
         # Convert only this cached thumbnail, without rewriting files or rendering
         # the PDF again. The response URL version also bypasses opaque HTTP caches.

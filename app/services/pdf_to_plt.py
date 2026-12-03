@@ -9,6 +9,7 @@ MAX_PDF_PAGES = 200
 PREVIEW_WIDTH_PX = 360
 EDITOR_PREVIEW_WIDTH_PX = 1080
 RASTER_DPI = 96
+BEZIER_STEPS = 12
 MAX_RASTER_SEGMENTS = 60000
 MM_TO_PT = 72 / 25.4
 DEFAULT_PDF_TO_PLT_LINE_WIDTH_MM = 1.0
@@ -26,7 +27,8 @@ def inspect_pdf(source, preview_folder, preview_id):
             raise ValueError(f'PDF 页数过多，最多支持 {MAX_PDF_PAGES} 页')
         if document.page_count == 0:
             raise ValueError('PDF 没有可用页面')
-        validate_pdf_complexity(document)
+        preflight = []
+        validate_pdf_complexity(document, preflight=preflight, fitz=fitz)
         # Imported here: the projection image packages this module without
         # pdf_cover_filter (see Dockerfile.projection) and never builds previews.
         from .pdf_cover_filter import detect_leading_cover_pages
@@ -52,6 +54,7 @@ def inspect_pdf(source, preview_folder, preview_id):
                 'width_mm': rect.width * 25.4 / 72,
                 'height_mm': rect.height * 25.4 / 72,
                 'preview_name': preview_path.name,
+                'preflight': preflight[index],
             }
             if index in cover_pages:
                 page_result['suggested_exclusion'] = 'cover'
@@ -132,7 +135,12 @@ def parse_preserve_outer_edges(value=False):
     raise ValueError('preserve_outer_edges 只支持 true 或 false')
 
 
-def convert_pdf_to_plt(source, options=None, path_postprocessor=None):
+class OutputSegmentLimit(ValueError):
+    def __init__(self):
+        super().__init__('PDF 线条数量超过服务器限制')
+
+
+def convert_pdf_to_plt(source, options=None, path_postprocessor=None, *, merge_over_limit=False):
     """Convert vector PDF paths, or raster page lines as a best-effort fallback, to HPGL."""
     options = options or {}
     fitz = load_fitz()
@@ -172,11 +180,10 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None):
             for slot, page_index in placements
         }
         page_cells = {page_index: cell for cell, page_index in cells.items()}
-        pages = {}
+        page_crops = {}
         base_sizes = {}
         extensions = {}
-        total_segments = 0
-        maximum_segments = max(1000, int(os.getenv('PDF_MAX_OUTPUT_SEGMENTS', '300000')))
+        maximum_segments = output_segment_limit()
         for index in enabled_pages:
             page = document.load_page(index)
             base_crop_rect = build_crop_rect(page, crop_margins, fitz, index + 1)
@@ -200,21 +207,30 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None):
                     (base_crop_rect.x0 - crop_rect.x0) * units_per_inch / 72,
                     (crop_rect.y1 - base_crop_rect.y1) * units_per_inch / 72,
                 )
-            extracted_page = _extract_page(
-                page,
-                units_per_inch,
-                fitz,
-                maximum_segments - total_segments,
-                crop_rect,
-                ignore_internal_guides=bool(embedded_layout),
-                ignore_crop_guides=metadata_mode != 'current',
-                **({'guide_crop_rect': base_crop_rect, 'respect_native_clips': True}
-                   if preserve_outer_edges else {}),
-            )
-            total_segments += sum(max(len(shape) - 1, 0) for shape in extracted_page['shapes'])
-            if total_segments > maximum_segments:
-                raise ValueError(f'PDF 线条数量过多，最多支持 {maximum_segments} 条')
-            pages[index] = extracted_page
+            page_crops[index] = (crop_rect, base_crop_rect)
+        extraction = dict(ignore_internal_guides=bool(embedded_layout),
+                          ignore_crop_guides=metadata_mode != 'current',
+                          preserve_outer_edges=preserve_outer_edges)
+        gap_units = round(margin_mm * units_per_inch / 25.4)
+        merged_overlaps = False
+        try:
+            pages = extract_layout_pages(document, page_crops, units_per_inch, fitz,
+                                         maximum_segments, **extraction)
+        except OutputSegmentLimit:
+            if not merge_over_limit:
+                raise
+            merged_overlaps = True
+        if merged_overlaps:
+            # Release the failed pass and its traceback before rereading any page.
+            tile_width = max(base.width for _, base in page_crops.values()) * units_per_inch / 72
+            tile_height = max(base.height for _, base in page_crops.values()) * units_per_inch / 72
+            offsets = layout_page_offsets(page_cells, rows, tile_width, tile_height, gap_units, extensions)
+            try:
+                pages = extract_layout_pages(document, page_crops, units_per_inch, fitz,
+                                             maximum_segments, merge_offsets=offsets, **extraction)
+            except OutputSegmentLimit:
+                raise ValueError(f'合并完全重合的线段后，参与页的线条数量仍超过 {maximum_segments:,} 段。'
+                                 '可移出封面、说明页，或按裁片分批转换。') from None
     finally:
         document.close()
 
@@ -225,35 +241,22 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None):
                   else max(page['width_units'] for page in pages.values()))
     tile_height = (max(size[1] for size in base_sizes.values()) if preserve_outer_edges
                    else max(page['height_units'] for page in pages.values()))
-    gap_units = round(margin_mm * units_per_inch / 25.4)
     output_paths = []
     output_width = columns * tile_width + max(columns - 1, 0) * gap_units
     output_height = rows * tile_height + max(rows - 1, 0) * gap_units
-    window_offsets = {}
+    window_offsets = layout_page_offsets(page_cells, rows, tile_width, tile_height, gap_units, extensions)
     min_x, min_y = 0, 0
     if preserve_outer_edges:
         max_x, max_y = output_width, output_height
-        for slot_index, page_index in placements:
-            row, column = page_index_to_cell(slot_index, rows, columns, order)
-            expand_left, expand_bottom = extensions[page_index]
-            x = column * (tile_width + gap_units) - expand_left
-            y = (rows - row - 1) * (tile_height + gap_units) - expand_bottom
-            window_offsets[page_index] = (x, y)
+        for page_index, (x, y) in window_offsets.items():
             min_x, min_y = min(min_x, x), min(min_y, y)
             max_x = max(max_x, x + pages[page_index]['width_units'])
             max_y = max(max_y, y + pages[page_index]['height_units'])
         output_width, output_height = max_x - min_x, max_y - min_y
         window_offsets = {index: (x - min_x, y - min_y)
                           for index, (x, y) in window_offsets.items()}
-    for slot_index, page_index in placements:
-        cell = page_index_to_cell(slot_index, rows, columns, order)
-        if cell is None:
-            continue
-        row, column = cell
-        offset_x = column * (tile_width + gap_units)
-        offset_y = (rows - row - 1) * (tile_height + gap_units)
-        if preserve_outer_edges:
-            offset_x, offset_y = window_offsets[page_index]
+    for _, page_index in placements:
+        offset_x, offset_y = window_offsets[page_index]
         for shape in pages[page_index]['shapes']:
             output_paths.append(offset_shape(shape, offset_x, offset_y))
 
@@ -317,6 +320,7 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None):
         'width_mm': round(output_width * 25.4 / units_per_inch, 2),
         'height_mm': round(output_height * 25.4 / units_per_inch, 2),
         'source_types': sorted({page['source_type'] for page in pages.values()}),
+        **({'merged_overlaps': True} if merged_overlaps else {}),
         'raster_fallback': any(page['source_type'] == 'raster' for page in pages.values()),
         'embedded_layout_detected': bool(embedded_layout),
         'embedded_layout_applied': embedded_layout_applied,
@@ -449,7 +453,11 @@ def open_pdf_document(source, fitz):
         raise
 
 
-def validate_pdf_complexity(document):
+def output_segment_limit():
+    return max(1000, int(os.getenv('PDF_MAX_OUTPUT_SEGMENTS', '300000')))
+
+
+def validate_pdf_complexity(document, *, preflight=None, fitz=None):
     maximum_pixels = max(1_000_000, int(os.getenv('PDF_MAX_TOTAL_PIXELS', '200000000')))
     maximum_drawings = max(1000, int(os.getenv('PDF_MAX_DRAWINGS', '250000')))
     total_pixels = 0
@@ -458,10 +466,21 @@ def validate_pdf_complexity(document):
         page = document.load_page(index)
         total_pixels += max(1, round(page.rect.width)) * max(1, round(page.rect.height))
         if total_pixels > maximum_pixels:
-            raise ValueError('PDF 页面总像素量超过服务器限制')
-        total_drawings += len(page.get_drawings())
+            raise ValueError(f'PDF 页面总像素量超过服务器限制（按原页面尺寸累计，上限 {maximum_pixels:,}）')
+        read_drawings = getattr(page, 'get_cdrawings', page.get_drawings)
+        if preflight is None:
+            total_drawings += len(read_drawings())
+        else:
+            # The projection-only runtime also imports this module. It never
+            # builds workbench thumbnails and does not need this dependency.
+            from .pdf_preflight import page_preflight
+            drawings = native_clip_drawings(page, read_drawings)
+            total_drawings += sum(d.get('type') not in ('clip', 'group') for d in drawings)
         if total_drawings > maximum_drawings:
-            raise ValueError('PDF 矢量路径数量超过服务器限制')
+            raise ValueError(f'PDF 矢量路径数量超过服务器限制（{maximum_drawings:,} 个绘图对象）')
+        if preflight is not None:
+            preflight.append(page_preflight(page, drawings, fitz, output_segment_limit()))
+            del drawings
 
 
 def parse_crop_margins(options):
@@ -497,12 +516,12 @@ def build_crop_rect(page, crop_margins, fitz, page_number=None):
     return fitz.Rect(left, top, page.rect.width - right, page.rect.height - bottom)
 
 
-def native_clip_drawings(page):
+def native_clip_drawings(page, read_drawings=None):
     """Read clip hierarchy when supported, retaining older Page compatibility."""
     try:
-        return page.get_drawings(extended=True)
+        return (read_drawings or page.get_drawings)(extended=True)
     except TypeError:
-        return page.get_drawings()
+        return (read_drawings or page.get_drawings)()
 
 
 def iter_native_clipped_drawings(page, drawings, fitz, crop_rect):
@@ -530,6 +549,56 @@ def iter_native_clipped_drawings(page, drawings, fitz, crop_rect):
             yield drawing, visible_crop
 
 
+def layout_page_offsets(page_cells, rows, tile_width, tile_height, gap_units, extensions):
+    offsets = {}
+    for index, (row, column) in page_cells.items():
+        left, bottom = extensions.get(index, (0, 0))
+        offsets[index] = (column * (tile_width + gap_units) - left,
+                          (rows - row - 1) * (tile_height + gap_units) - bottom)
+    return offsets
+
+
+def extract_layout_pages(document, page_crops, units_per_inch, fitz, remaining_segments, *,
+                         ignore_internal_guides, ignore_crop_guides, preserve_outer_edges,
+                         merge_offsets=None):
+    pages = {}
+    seen_edges = set() if merge_offsets is not None else None
+    for index, (crop, base_crop) in page_crops.items():
+        page = _extract_page(
+            document.load_page(index), units_per_inch, fitz, remaining_segments, crop,
+            ignore_internal_guides=ignore_internal_guides,
+            ignore_crop_guides=ignore_crop_guides,
+            **({'guide_crop_rect': base_crop, 'respect_native_clips': True}
+               if preserve_outer_edges else {}),
+            **({'seen_edges': seen_edges, 'page_offset': merge_offsets[index]}
+               if merge_offsets is not None else {}),
+        )
+        remaining_segments -= sum(len(shape) - 1 for shape in page['shapes'])
+        if remaining_segments < 0:
+            raise OutputSegmentLimit()
+        pages[index] = page
+    return pages
+
+
+def unique_visible_runs(points, seen_edges, placed_point):
+    """Keep first traversal in either direction, splitting at repeated edges."""
+    run = []
+    for start, end in zip(points, points[1:]):
+        a, b = placed_point(start), placed_point(end)
+        edge = (a, b) if a <= b else (b, a)
+        if edge in seen_edges:
+            if run:
+                yield run
+                run = []
+            continue
+        seen_edges.add(edge)
+        if not run:
+            run.append(start)
+        run.append(end)
+    if run:
+        yield run
+
+
 def _extract_page(
     page,
     units_per_inch,
@@ -540,15 +609,25 @@ def _extract_page(
     ignore_crop_guides=True,
     guide_crop_rect=None,
     respect_native_clips=False,
+    seen_edges=None,
+    page_offset=(0, 0),
 ):
     crop_rect = crop_rect or fitz.Rect(0, 0, page.rect.width, page.rect.height)
     page_width = crop_rect.width * units_per_inch / 72
     page_height = crop_rect.height * units_per_inch / 72
     shapes = []
-    drawings = native_clip_drawings(page) if respect_native_clips else page.get_drawings()
+    merge_overlaps = seen_edges is not None
+    compact = merge_overlaps and hasattr(page, 'get_cdrawings')
+    read_drawings = page.get_cdrawings if compact else page.get_drawings
+    drawings = native_clip_drawings(page, read_drawings) if respect_native_clips else read_drawings()
     rotation_matrix = getattr(page, 'rotation_matrix', None)
     visible_drawings = (iter_native_clipped_drawings(page, drawings, fitz, crop_rect)
                         if respect_native_clips else ((drawing, crop_rect) for drawing in drawings))
+    def placed_point(point):
+        return ((point.x - crop_rect.x0) * units_per_inch / 72 + page_offset[0],
+                (crop_rect.y1 - point.y) * units_per_inch / 72 + page_offset[1])
+
+    seen_items = set() if merge_overlaps else None
     for drawing, visible_crop in visible_drawings:
         if respect_native_clips:
             # A fully transparent or pure white fill without a stroke has
@@ -564,29 +643,46 @@ def _extract_page(
         if ignore_crop_guides and is_crop_guide_drawing(drawing, guide_crop_rect or crop_rect, rotation_matrix, fitz):
             continue
         drawing_shapes = []
+        clip_key = tuple(visible_crop) if merge_overlaps else None
         for item in drawing.get('items', []):
-            points = drawing_item_points(item, fitz)
+            if merge_overlaps:
+                # An exact primitive in the same clip yields the same segments.
+                # This bounded cache only avoids repeatedly flattening curves.
+                key = (item, clip_key)
+                if key in seen_items:
+                    continue
+                if len(seen_items) >= 16384:
+                    seen_items.clear()
+                seen_items.add(key)
+            if merge_overlaps and item[0] == 'c' and tuple(item[1]) > tuple(item[-1]):
+                # Reversed control points describe the same curve. Evaluate it in
+                # one direction to avoid last-bit differences in the segment keys.
+                points = drawing_item_points(('c', *reversed(item[1:])), fitz)[::-1]
+            else:
+                points = drawing_item_points(item, fitz)
             # get_drawings 返回未旋转坐标，先转成与预览及 page.rect 一致的显示坐标。
             if rotation_matrix is not None:
                 points = [point * rotation_matrix for point in points]
-            for visible_points in clip_page_polyline(
+            for clipped in clip_page_polyline(
                 points,
                 page.rect.width,
                 page.rect.height,
                 fitz,
                 visible_crop,
             ):
-                if len(visible_points) - 1 > remaining_segments:
-                    raise ValueError('PDF 线条数量超过服务器限制')
-                converted = [
-                    {
-                        'x': (point.x - crop_rect.x0) * units_per_inch / 72,
-                        'y': (crop_rect.y1 - point.y) * units_per_inch / 72,
-                    }
-                    for point in visible_points
-                ]
-                append_contiguous_shape(drawing_shapes, converted)
-                remaining_segments -= len(visible_points) - 1
+                runs = unique_visible_runs(clipped, seen_edges, placed_point) if merge_overlaps else (clipped,)
+                for visible_points in runs:
+                    if len(visible_points) - 1 > remaining_segments:
+                        raise OutputSegmentLimit()
+                    converted = [
+                        {
+                            'x': (point.x - crop_rect.x0) * units_per_inch / 72,
+                            'y': (crop_rect.y1 - point.y) * units_per_inch / 72,
+                        }
+                        for point in visible_points
+                    ]
+                    append_contiguous_shape(drawing_shapes, converted)
+                    remaining_segments -= len(visible_points) - 1
         shapes.extend(drawing_shapes)
     has_vector_drawings = (any(item.get('type') not in {'clip', 'group'} for item in drawings)
                            if respect_native_clips else bool(drawings))
@@ -675,6 +771,14 @@ def is_crop_guide_drawing(drawing, crop_rect, rotation_matrix, fitz):
 
 def drawing_item_points(item, fitz):
     kind = item[0]
+    if isinstance(item[1], tuple):
+        # Compact MuPDF paths use tuples. Match Page.get_drawings normalization.
+        if kind == 're':
+            item = (kind, fitz.Rect(item[1]).normalize())
+        elif kind == 'qu':
+            item = (kind, fitz.Quad(item[1]))
+        elif kind in ('l', 'c'):
+            item = (kind, *(fitz.Point(point) for point in item[1:]))
     if kind == 'l':
         return [item[1], item[2]]
     if kind == 're':
@@ -758,7 +862,7 @@ def fitz_points_equal(first, second):
     return abs(first.x - second.x) < 1e-7 and abs(first.y - second.y) < 1e-7
 
 
-def cubic_bezier(start, control_a, control_b, end, fitz, steps=12):
+def cubic_bezier(start, control_a, control_b, end, fitz, steps=BEZIER_STEPS):
     points = []
     for index in range(steps + 1):
         t = index / steps
@@ -811,8 +915,11 @@ def rasterize_page(
                         {'x': x * pixel_units, 'y': (pixmap.height - y) * pixel_units},
                     ])
                 run_start = None
-                if len(shapes) > min(MAX_RASTER_SEGMENTS, remaining_segments):
-                    raise ValueError('PDF 线条数量超过服务器限制')
+                if len(shapes) > MAX_RASTER_SEGMENTS:
+                    raise ValueError(f'图片页描线超过单页线条数量上限 {MAX_RASTER_SEGMENTS:,} 段。'
+                                     '可换用原始矢量 PDF，或将这一页按裁片分开。')
+                if len(shapes) > remaining_segments:
+                    raise OutputSegmentLimit()
     return shapes
 
 

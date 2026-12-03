@@ -21,7 +21,7 @@ JOB_OUTPUT_VERSIONS = {
     'pdf_to_plt': '4-metric-pen-width',
     'pdf_to_pdf': '2-skip-leading-cover',
     'pattern_pdf_to_plt': '2-whole-sheet',
-    'pdf_preview': '5-cover-suggestion',
+    'pdf_preview': '6-workbench-preflight',
 }
 LONG_CONVERSION_JOB_TYPES = {'pdf_to_pdf', 'pattern_pdf_to_plt'}
 
