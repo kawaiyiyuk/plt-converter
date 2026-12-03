@@ -512,9 +512,12 @@ def execute_pdf_layout_suggestion(job_id, attempt=None):
     try:
         if not input_path.exists():
             raise ValueError('PDF 预览已过期，请重新选择文件')
+        from .services.pdf_preflight import common_frame_margins
+        frame = common_frame_margins(result.get('pages', []), result.get('layout_suggestion_page_indexes'))
         suggestion = optimize_pdf_layout(
             input_path.read_bytes(), metadata_mode=result.get('layout_suggestion_mode'),
             page_indexes=result.get('layout_suggestion_page_indexes'),
+            **({'common_frame': frame} if frame else {}),
         )
     except Exception as error:
         _finish_pdf_layout_suggestion(
@@ -617,7 +620,7 @@ def _execute(record, connection):
 
     if job_type == 'pdf_to_plt':
         _update_job_progress(job_id, connection, progress=35)
-        plt, layout = convert_pdf_to_plt(source, options)
+        plt, layout = convert_pdf_to_plt(source, options, merge_over_limit=True)
         output_path = job_root / f"{Path(record['filename']).stem}.plt"
         output_path.write_bytes(plt)
         return {'result_path': str(output_path), 'filename': output_path.name, 'layout': layout, 'mime_type': 'application/octet-stream'}
