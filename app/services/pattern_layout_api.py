@@ -253,6 +253,25 @@ def source_phase_prefixes(paths):
     return phase_prefix
 
 
+def _phase_continuous(previous, path, index, t0, lt, style, chain):
+    if previous is None or previous[6] != chain or previous[0] != path['id'] or previous[3] != lt or previous[4] != style.get('lt_generation'):
+        return False
+    prior_index, prior_t = previous[1], previous[2]
+    if prior_index == index:
+        if prior_t == t0:
+            return True
+        return abs(prior_t - t0) <= 4 * math.ulp(max(1.0, abs(prior_t), abs(t0))) and math.dist(
+            _fold_interval_point(path, index, prior_t), _fold_interval_point(path, index, t0)
+        ) <= 1e-9
+    if prior_index + 1 != index:
+        return False
+    if prior_t == 1 and t0 == 0:
+        return True
+    if abs(prior_t - 1) > 4 * math.ulp(1.0) or abs(t0) > 4 * math.ulp(1.0):
+        return False
+    return math.dist(_fold_interval_point(path, prior_index, prior_t), _fold_interval_point(path, index, t0)) <= 1e-9
+
+
 def hpgl_decimal(value):
     """Round-trip finite binary floats as plain HPGL decimals, never exponents."""
     from decimal import Decimal
@@ -355,7 +374,42 @@ def _fold_candidate_entries(candidate,lookup):
     return entries
 
 
-def _validate_fold_edge(fold_edge,candidate,lookup):
+# Default HPGL grid: 1016 units/inch = 40 units/mm. This allowance
+# applies across an axis only, never between consecutive source endpoints.
+_FOLD_GRID_MM = 0.025
+_FOLD_GRID_ANGLE_SINE = math.sin(math.radians(1.5))
+
+
+def _fold_chain_reaches(start, finish, segments, tolerance):
+    """Follow directed source segments without joining nearby disconnected ends."""
+    def cell(point):
+        return (math.floor(point[0] / tolerance), math.floor(point[1] / tolerance))
+
+    by_start = {}
+    for index, (p0, p1) in enumerate(segments):
+        by_start.setdefault(cell(p0), []).append((index, p0, p1))
+    frontier = [start]
+    queued = {tuple(start)}
+    visited = set()
+    while frontier:
+        end = frontier.pop()
+        if math.dist(end, finish) <= tolerance:
+            return True
+        cx, cy = cell(end)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for index, p0, p1 in by_start.get((cx + dx, cy + dy), ()):
+                    if index in visited or math.dist(p0, end) > tolerance:
+                        continue
+                    visited.add(index)
+                    key = tuple(p1)
+                    if key not in queued:
+                        queued.add(key)
+                        frontier.append(p1)
+    return False
+
+
+def _validate_fold_edge_core(fold_edge,candidate,lookup,quantized=False,allow_markings=False):
     """Validate a confirmed source fold edge and return exact skip intervals.
 
     The edge must be the complete connected straight outer-boundary interval
@@ -375,8 +429,26 @@ def _validate_fold_edge(fold_edge,candidate,lookup):
     def along(point):return direction[0]*(point[0]-a[0])+direction[1]*(point[1]-a[1])
     raw=fold_edge.get('fragments')
     if not isinstance(raw,list) or not raw:_fold_error()
+    band = _FOLD_GRID_MM + tol if quantized else tol
+    chain = []
+
+    def supports_axis(p0,p1):
+        if max(abs(signed(p0)),abs(signed(p1)))>band:return False
+        if not quantized:return True
+        vx,vy=p1[0]-p0[0],p1[1]-p0[1]
+        return abs(vx*direction[1]-vy*direction[0])<=_FOLD_GRID_ANGLE_SINE*math.hypot(vx,vy)+tol
+
     candidate_intervals={}
     for entry in entries:
+        # Never trim a tiny admissible-looking subinterval from a marking
+        # whose actual candidate segment leaves the grid band.
+        if quantized:
+            p0, p1 = entry['a'], entry['b']
+            if not supports_axis(p0, p1):
+                continue
+            lo, hi = sorted((along(p0), along(p1)))
+            if (lo < -tol and hi >= -tol) or (hi > length + tol and lo <= length + tol):
+                _fold_error()  # An eligible source edge continues outside the selected run.
         candidate_intervals.setdefault((entry['path_id'],entry['segment_index']),[]).append((entry['t0'],entry['t1']))
     candidate_intervals={key:_fold_merge(parts) for key,parts in candidate_intervals.items()}
     fragments=[];projected=[]
@@ -390,13 +462,37 @@ def _validate_fold_edge(fold_edge,candidate,lookup):
         if not 0<=t0<t1<=1:_fold_error()
         p0,p1=_fold_interval_point(path,index,t0),_fold_interval_point(path,index,t1)
         if math.dist(p0,p1)<=tol:_fold_error()
-        if abs(signed(p0))>tol or abs(signed(p1))>tol:_fold_error()
+        if quantized:
+            if max(abs(signed(p0)),abs(signed(p1)))>band:_fold_error()
+            whole_a,whole_b=path['points'][index:index+2]
+            vx,vy=whole_b[0]-whole_a[0],whole_b[1]-whole_a[1]
+            if abs(vx*direction[1]-vy*direction[0])>_FOLD_GRID_ANGLE_SINE*math.hypot(vx,vy)+tol:_fold_error()
+        elif abs(signed(p0))>tol or abs(signed(p1))>tol:_fold_error()
         u0,u1=along(p0)/length,along(p1)/length
         tol_u=tol/length
         if min(u0,u1)<-tol_u or max(u0,u1)>1+tol_u:_fold_error()
         if not _fold_covered(candidate_intervals.get((path_id,index),[]),t0,t1):_fold_error()
         fragments.append({'path_id':path_id,'segment_index':index,'t0':t0,'t1':t1})
         projected.append((max(0.,min(u0,u1)),min(1.,max(u0,u1))))
+        if quantized:
+            chain.append((p0, p1) if u0 <= u1 else (p1, p0))
+    if quantized and not _fold_chain_reaches(a, b, chain, tol):
+        # Split only at actual geometric intersections. In particular, two
+        # collinear segments whose intervals overlap form a continuous edge
+        # even when neither segment starts at the other segment's endpoint.
+        noded = unary_union([LineString(segment) for segment in chain])
+        lines = list(noded.geoms) if hasattr(noded, 'geoms') else [noded]
+        split_chain = []
+        for line in lines:
+            if line.geom_type != 'LineString':
+                _fold_error()
+            for start, end in zip(line.coords, list(line.coords)[1:]):
+                p0, p1 = list(start), list(end)
+                if math.dist(p0, p1) <= tol:
+                    continue
+                split_chain.append((p0, p1) if along(p0) <= along(p1) else (p1, p0))
+        if not _fold_chain_reaches(a, b, split_chain, tol):
+            _fold_error()
     cursor=0.;tol_u=tol/length
     for lo,hi in _fold_merge(projected):
         if lo>cursor+tol_u:_fold_error()
@@ -410,12 +506,17 @@ def _validate_fold_edge(fold_edge,candidate,lookup):
     # of the confirmed skip set; otherwise the exported fold line would retain
     # a residual duplicate or a different source path's edge.
     for entry in entries:
-        if abs(signed(entry['a']))>tol or abs(signed(entry['b']))>tol:continue
+        if not supports_axis(entry['a'],entry['b']):continue
         dx,dy=entry['b'][0]-entry['a'][0],entry['b'][1]-entry['a'][1]
         segment_length=math.hypot(dx,dy)
         if segment_length<=tol:continue
-        s0=((a[0]-entry['a'][0])*dx+(a[1]-entry['a'][1])*dy)/(segment_length*segment_length)
-        s1=((b[0]-entry['a'][0])*dx+(b[1]-entry['a'][1])*dy)/(segment_length*segment_length)
+        if quantized:
+            u0,u1=along(entry['a']),along(entry['b'])
+            if abs(u1-u0)<=tol:continue
+            s0,s1=-u0/(u1-u0),(length-u0)/(u1-u0)
+        else:
+            s0=((a[0]-entry['a'][0])*dx+(a[1]-entry['a'][1])*dy)/(segment_length*segment_length)
+            s1=((b[0]-entry['a'][0])*dx+(b[1]-entry['a'][1])*dy)/(segment_length*segment_length)
         lo,hi=max(0.,min(s0,s1)),min(1.,max(s0,s1))
         if hi-lo<=tol/segment_length:continue
         start=entry['t0']+(entry['t1']-entry['t0'])*lo
@@ -424,26 +525,162 @@ def _validate_fold_edge(fold_edge,candidate,lookup):
     # The selected edge must be the complete connected collinear boundary
     # interval of this candidate. Evidence comes from the candidate's own
     # source refs, so a compact project without private outer geometry works.
+    high=low=0.
     axis_intervals=[]
     for entry in entries:
-        if abs(signed(entry['a']))<=tol and abs(signed(entry['b']))<=tol:
+        d0,d1=signed(entry['a']),signed(entry['b'])
+        high=max(high,d0,d1);low=min(low,d0,d1)
+        if not quantized and abs(d0)<=tol and abs(d1)<=tol:
             u0,u1=along(entry['a'])/length,along(entry['b'])/length
             axis_intervals.append((min(u0,u1),max(u0,u1)))
-    positive=negative=False
-    for entry in entries:
-        for point in (entry['a'],entry['b']):
-            distance=signed(point)
-            if distance>tol:positive=True
-            elif distance<-tol:negative=True
-    if positive and negative:_fold_error()
-    if not positive and not negative:_fold_error()
-    host=None
-    for lo,hi in _fold_merge(axis_intervals,tol_u):
-        if lo<=tol_u and hi>=1-tol_u:
-            host=(lo,hi);break
-    if host is None:_fold_error()
-    if host[0]<-tol_u or host[1]>1+tol_u:_fold_error()
-    return {'a':a,'b':b,'axis':(a,direction),'tol':tol,'skip':skip,'fragments':fragments}
+    if max(high,-low)<=band:_fold_error()
+    subject = None
+    if allow_markings:
+        # A continuous source line that crosses the selected axis on both sides
+        # is ambiguous even if an independent closed boundary can be recovered.
+        for entry in entries:
+            d0,d1=signed(entry['a']),signed(entry['b'])
+            if (d0>band and d1<-band) or (d1>band and d0<-band):_fold_error()
+        # Every complete closed source path carried by the candidate must
+        # stay on the same side. A second closed body cannot be treated as a mark.
+        closed_sides = []
+        complete_intervals = {}
+        for entry in entries:
+            complete_intervals.setdefault((entry['path_id'],entry['segment_index']),[]).append((entry['t0'],entry['t1']))
+        complete_intervals = {key:_fold_merge(parts) for key,parts in complete_intervals.items()}
+        for path_id in {entry['path_id'] for entry in entries}:
+            source = lookup[path_id]
+            points = source['points']
+            if len(points)<4 or math.dist(points[0],points[-1])>tol:
+                continue
+            if not all(math.dist(points[i],points[i+1])<=tol or
+                       _fold_covered(complete_intervals.get((path_id,i),[]),0.,1.)
+                       for i in range(len(points)-1)):
+                continue
+            polygon = Polygon(points)
+            if polygon.is_empty or not polygon.is_valid or polygon.area<=tol*tol:
+                continue
+            distances = [signed(p) for p in points]
+            if min(max(distances),-min(distances))>band:
+                _fold_error()
+            if max(distances)>band:closed_sides.append(1)
+            if min(distances)<-band:closed_sides.append(-1)
+        if 1 in closed_sides and -1 in closed_sides:
+            _fold_error()
+        # Prefer an actual closed source outline containing the selected edge.
+        # Its endpoint neighbours must also belong to this candidate.
+        for path_id in {fragment['path_id'] for fragment in fragments}:
+            source=lookup[path_id]
+            points=source['points']
+            if len(points)<4 or math.dist(points[0],points[-1])>tol:continue
+            polygon=Polygon(points)
+            if polygon.is_empty or not polygon.is_valid:continue
+            perimeter=LineString(polygon.exterior.coords)
+            if LineString((a,b)).difference(perimeter.buffer(band)).length>tol:continue
+            path_segments=[]
+            for fragment in fragments:
+                if fragment['path_id'] != path_id:continue
+                idx=fragment['segment_index']
+                p0=_fold_interval_point(source,idx,fragment['t0'])
+                p1=_fold_interval_point(source,idx,fragment['t1'])
+                path_segments.append((p0,p1) if along(p0)<=along(p1) else (p1,p0))
+            if not _fold_chain_reaches(a,b,path_segments,tol):continue
+            signs=[signed(p) for p in points]
+            if min(max(signs),-min(signs))>band or max(max(signs),-min(signs))<=band:continue
+            end_ok=[]
+            for q in (a,b):
+                witnessed=False
+                for entry in entries:
+                    if entry['path_id']!=path_id:continue
+                    p0,p1=entry['a'],entry['b']
+                    if math.dist(p0,q)<=tol:other=p1
+                    elif math.dist(p1,q)<=tol:other=p0
+                    else:continue
+                    vx,vy=other[0]-q[0],other[1]-q[1]
+                    n=math.hypot(vx,vy)
+                    if n>tol and abs(vx*direction[1]-vy*direction[0])>_FOLD_GRID_ANGLE_SINE*n+tol:
+                        witnessed=True;break
+                end_ok.append(witnessed)
+            if all(end_ok):subject=polygon;break
+        if subject is None:
+            # For outlines made of multiple source paths, prove a single
+            # closed subject using only the actual referenced source lines.
+            try:
+                from shapely.ops import polygonize
+                lines=[LineString((entry['a'],entry['b'])) for entry in entries if math.dist(entry['a'],entry['b'])>tol]
+                candidate_polygon=unary_union(list(polygonize(unary_union(lines))))
+            except Exception:
+                candidate_polygon=None
+            if candidate_polygon is not None and candidate_polygon.geom_type=='Polygon' and not candidate_polygon.is_empty and candidate_polygon.is_valid:
+                perimeter=LineString(candidate_polygon.exterior.coords)
+                if LineString((a,b)).difference(perimeter.buffer(band)).length<=tol:
+                    coords=list(candidate_polygon.exterior.coords)[:-1]
+                    witnessed=[]
+                    for axis_end in (a,b):
+                        i=min(range(len(coords)),key=lambda j:math.dist(coords[j],axis_end))
+                        if math.dist(coords[i],axis_end)>band:
+                            witnessed.append(False);continue
+                        before,point,after=coords[i-1],coords[i],coords[(i+1)%len(coords)]
+                        u=(point[0]-before[0],point[1]-before[1])
+                        v=(after[0]-point[0],after[1]-point[1])
+                        lu,lv=math.hypot(*u),math.hypot(*v)
+                        witnessed.append(lu>tol and lv>tol and (u[0]*v[0]+u[1]*v[1]<=0 or abs(u[0]*v[1]-u[1]*v[0])>_FOLD_GRID_ANGLE_SINE*lu*lv))
+                    if all(witnessed):subject=candidate_polygon
+        if subject is None:_fold_error()
+        signs=[signed(p) for p in subject.exterior.coords]
+        if min(max(signs),-min(signs))>band or max(max(signs),-min(signs))<=band:_fold_error()
+        # A run that fades smoothly into a curve ends on a sampled chord,
+        # not at a true corner. Extrapolate the incoming tangent from three
+        # successive turns of that same verified source boundary.
+        # Polygon rings may repeat the closing vertex or consecutive points.
+        # Remove zero-length chords before circular neighbour sampling.
+        coords=[]
+        for point in list(subject.exterior.coords)[:-1]:
+            if not coords or math.dist(coords[-1],point)>tol:
+                coords.append(point)
+        while len(coords)>1 and math.dist(coords[0],coords[-1])<=tol:
+            coords.pop()
+        if len(coords)<3:_fold_error()
+        for axis_end,axis_out in ((a,(-direction[0],-direction[1])),(b,direction)):
+            vertex=min(range(len(coords)),key=lambda i:math.dist(coords[i],axis_end))
+            if math.dist(coords[vertex],axis_end)>band:_fold_error()
+            origin=coords[vertex]
+            choices=[]
+            for step in (-1,1):
+                pt=coords[(vertex+step)%len(coords)]
+                vec=(pt[0]-origin[0],pt[1]-origin[1])
+                choices.append((vec[0]*axis_out[0]+vec[1]*axis_out[1],step))
+            step=max(choices)[1]
+            vectors=[]
+            for i in range(3):
+                p0=coords[(vertex+i*step)%len(coords)]
+                p1=coords[(vertex+(i+1)*step)%len(coords)]
+                v=(p1[0]-p0[0],p1[1]-p0[1])
+                if math.hypot(*v)<=tol:break
+                vectors.append(v)
+            if len(vectors)<3:continue
+            def signed_angle(u,v):return math.atan2(u[0]*v[1]-u[1]*v[0],u[0]*v[0]+u[1]*v[1])
+            t1=signed_angle(axis_out,vectors[0])
+            t2=signed_angle(vectors[0],vectors[1])
+            t3=signed_angle(vectors[1],vectors[2])
+            if (t1>0 and t2>0 and t3>0) or (t1<0 and t2<0 and t3<0):
+                l1,l2=math.hypot(*vectors[0]),math.hypot(*vectors[1])
+                tangent=t1-t2*l1/(l1+l2)
+                if abs(tangent)<=math.radians(1.5):_fold_error()
+    elif min(high,-low)>band:
+        _fold_error()
+    if not quantized:
+        host=next(((lo,hi) for lo,hi in _fold_merge(axis_intervals,tol_u) if lo<=tol_u and hi>=1-tol_u),None)
+        if host is None or host[0]<-tol_u or host[1]>1+tol_u:_fold_error()
+    return {'a':a,'b':b,'axis':(a,direction),'tol':tol,'body_tol':band,'skip':skip,'fragments':fragments}
+
+
+def _validate_fold_edge(fold_edge,candidate,lookup,allow_markings=False):
+    try:
+        return _validate_fold_edge_core(fold_edge,candidate,lookup,allow_markings=allow_markings)
+    except PatternLayoutExportError as error:
+        if error.code!='invalid_fold_edge':raise
+        return _validate_fold_edge_core(fold_edge,candidate,lookup,quantized=True,allow_markings=allow_markings)
 
 
 def _fabric_lay_mode(document):
@@ -580,8 +817,8 @@ def export_project(source_bytes, document):
             return [layout[0]*units, -layout[1]*units]
         cut_mode=_placement_cut_mode(placement,lay_mode,schema)
         fold=None
-        if placement.get('fold_edge') is not None:
-            fold=_validate_fold_edge(placement['fold_edge'],candidate,lookup)
+        if cut_mode != 'normal' and placement.get('fold_edge') is not None:
+            fold=_validate_fold_edge(placement['fold_edge'],candidate,lookup,allow_markings=cut_mode=='unfolded')
         export_fragments=_fold_export_fragments(candidate,cut_mode,fold)
         if cut_mode=='on_fold':
             # Layout millimetres keep the recognition y-down convention; top
@@ -598,8 +835,8 @@ def export_project(source_bytes, document):
                 for t in (fragment['t0'],fragment['t1']):
                     y=layout_point(_fold_export_point(path,fragment['segment_index'],t,reflected,fold['axis']))[1]
                     if fold_side=='top':
-                        if y<-fold['tol']:_fold_error()
-                    elif y>fold_y+fold['tol']:_fold_error()
+                        if y<-fold['body_tol']:_fold_error()
+                    elif y>fold_y+fold['body_tol']:_fold_error()
         previous = None
         for fragment,chain,reflected in export_fragments:
             path = lookup.get(fragment['path_id'])
@@ -613,7 +850,7 @@ def export_project(source_bytes, document):
             style = path['segment_styles'][index]
             lt = style['lt_argument'] or ''
             key = (path['id'],index,t1,lt,style.get('lt_generation'),style.get('line_width_units',path.get('line_width_units')),chain)
-            continuous = previous is not None and previous[6]==chain and previous[0]==path['id'] and previous[3]==lt and previous[4]==style.get('lt_generation') and ((previous[1]==index and previous[2]==t0) or (previous[1]+1==index and previous[2]==1 and t0==0))
+            continuous = _phase_continuous(previous, path, index, t0, lt, style, chain)
             if lt:
                 try: lt_values=[float(v) for v in lt.replace(',', ' ').split()]
                 except ValueError: lt_values=[]
@@ -782,8 +1019,8 @@ def export_multi_source_project(sources_by_id, document):
             return [layout[0]*out_units,-layout[1]*out_units]
         cut_mode=_placement_cut_mode(placement,lay_mode,schema)
         fold=None
-        if placement.get('fold_edge') is not None:
-            fold=_validate_fold_edge(placement['fold_edge'],candidate,lookup)
+        if cut_mode != 'normal' and placement.get('fold_edge') is not None:
+            fold=_validate_fold_edge(placement['fold_edge'],candidate,lookup,allow_markings=cut_mode=='unfolded')
         export_fragments=_fold_export_fragments(candidate,cut_mode,fold)
         if cut_mode=='on_fold':
             fold_y=0
@@ -796,8 +1033,8 @@ def export_multi_source_project(sources_by_id, document):
                 for t in (fragment['t0'],fragment['t1']):
                     y=layout_point(_fold_export_point(path,fragment['segment_index'],t,reflected,fold['axis']))[1]
                     if fold_side=='top':
-                        if y<-fold['tol']:_fold_error()
-                    elif y>fold_y+fold['tol']:_fold_error()
+                        if y<-fold['body_tol']:_fold_error()
+                    elif y>fold_y+fold['body_tol']:_fold_error()
         previous=None
         for fragment,chain,reflected in export_fragments:
             path=lookup.get(fragment['path_id'])
@@ -812,7 +1049,7 @@ def export_multi_source_project(sources_by_id, document):
             style=path['segment_styles'][index]
             lt=style['lt_argument'] or ''
             key=(path['id'],index,t1,lt,style.get('lt_generation'),style.get('line_width_units',path.get('line_width_units')),chain)
-            continuous=previous is not None and previous[6]==chain and previous[0]==path['id'] and previous[3]==lt and previous[4]==style.get('lt_generation') and ((previous[1]==index and previous[2]==t0) or (previous[1]+1==index and previous[2]==1 and t0==0))
+            continuous = _phase_continuous(previous, path, index, t0, lt, style, chain)
             if lt:
                 try: lt_values=[float(v) for v in lt.replace(',',' ').split()]
                 except ValueError: lt_values=[]

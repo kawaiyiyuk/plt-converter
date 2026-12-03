@@ -1,5 +1,6 @@
 import hashlib
 import unittest
+from unittest.mock import patch
 
 from app.services.pattern_layout_api import (
     PatternLayoutExportError,
@@ -292,12 +293,28 @@ class MultiSourceExportTests(unittest.TestCase):
             export_multi_source_project({'src-1': src_a, 'src-2': src_b}, rot_doc)
         self.assertEqual(ctx.exception.code, 'label_pose_not_faithful')
 
-    def test_fingerprints_unchanged(self):
+    def test_export_fingerprint_tracks_mixed_source_and_phase_helper(self):
+        from app.services import pattern_layout_fingerprint as fingerprint
+        original = fingerprint.function_components
+        with patch('app.services.pattern_layout_fingerprint.environment', return_value={'runtime': 'test-fixture'}):
+            baseline = fingerprint.export_runtime_version()
+            recognition_baseline = fingerprint.recognition_code_version()
+            for changed in ('export_multi_source_project', '_phase_continuous'):
+                def altered(path, names, changed=changed):
+                    result = original(path, names)
+                    if changed in result:
+                        result[changed] = 'changed-source'
+                    return result
+                with patch('app.services.pattern_layout_fingerprint.function_components', side_effect=altered):
+                    self.assertNotEqual(baseline, fingerprint.export_runtime_version())
+                    self.assertEqual(fingerprint.recognition_code_version(), recognition_baseline)
+
+    def test_export_fingerprint_with_fixed_environment(self):
         self.assertRegex(recognition_code_version(), r'^[a-f0-9]{64}$')
-        self.assertEqual(
-            export_runtime_version(),
-            '0f383501478e60b221fac3d5ac113cba7662b410d34f9c59c20927988646868f',
-        )
+        self.assertRegex(export_runtime_version(), r'^[a-f0-9]{64}$')
+        # Pin the code contract without pinning a contributor's Python, OS or GEOS.
+        with patch('app.services.pattern_layout_fingerprint.environment', return_value={'runtime': 'test-fixture'}):
+            self.assertEqual(export_runtime_version(), 'd803274996341778b5268f10c7ffbaa8f4a9916ab9d8c392cfcd02a9e01cf2b4')
 
 
 if __name__ == '__main__':

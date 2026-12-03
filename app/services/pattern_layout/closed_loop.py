@@ -41,6 +41,21 @@ def interval_parts(a,b,region,eps,bounds=None,*,source_length=None):
         if part.length<=eps:continue
         ts=[line.project(Point(p))/length for p in part.coords];result.append((max(0,min(ts)),min(1,max(ts))))
     return sorted(result)
+def shared_boundary_segment(a, b, boundary, owner_boundaries, numeric_tolerance):
+    # 原始整段被两个裁片外环同时覆盖时，容忍交点计算的数值舍入。
+    endpoints = (Point(a), Point(b))
+    if any(point.distance(boundary) > numeric_tolerance for point in endpoints):
+        return False
+    source = LineString([a, b])
+    if source.difference(boundary.buffer(numeric_tolerance)).length > numeric_tolerance:
+        return False
+    for other in owner_boundaries:
+        if any(point.distance(other) > numeric_tolerance for point in endpoints):
+            continue
+        if source.difference(other.buffer(numeric_tolerance)).length <= numeric_tolerance:
+            return True
+    return False
+
 def merge_intervals(parts,eps=1e-12):
     out=[]
     for a,b in sorted(parts):
@@ -189,6 +204,12 @@ def build_geometry(paths,width,height,units,*,include_full_support_audit=True,in
                     distance+=length;continue
                 if blocked and status!='suspected_layout_frame':
                     parts=[] if not shared_bounds else interval_parts(a,b,shared_boundary,eps,shared_bounds,source_length=length)
+                    # 两个外环交点的舍入误差可能令整条共边的精确交集退化为点。
+                    # 仅在两侧均完整覆盖原始线段时恢复其原始引用。
+                    if not parts and inside and inside[0][0] <= 1e-12 and inside[-1][1] >= 1 - 1e-12:
+                        owners = (loop_byid[rid]['poly'].boundary for rid in possible if rid in loop_byid)
+                        if shared_boundary_segment(a, b, p.boundary, owners, eps):
+                            parts = [(0.,1.)]
                     if inside:
                         has_foreign=True
                         if include_research_audits:foreign.append({'path_id':sid,'segment_index':si,'reason':'unique_structural_owner_or_foreign_family_only_shared_boundary_may_be_reused','inside_intervals':inside,'shared_boundary_intervals':parts})
