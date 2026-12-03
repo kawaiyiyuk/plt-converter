@@ -4,7 +4,7 @@ import hashlib
 import math
 import unittest
 
-from app.services.pattern_layout_api import (_fold_reflect, PatternLayoutExportError, export_project,
+from app.services.pattern_layout_api import (_fold_reflect, _validate_fold_edge, export_multi_source_project, PatternLayoutExportError, export_project,
                                              recognize_source, source_paths)
 from app.services.plt_parser import parse_plt
 
@@ -333,6 +333,178 @@ class FoldExportTests(unittest.TestCase):
                                           'candidates': [self.candidate],
                                           'placements': [{'piece_id': self.candidate['id'], 'x': 30, 'y': 0,
                                                           'cut_mode': 'on_fold', 'fold_edge': self.edge}]})
+
+
+def quantized_fixture(mid=0.02, gap=0, axis=(0, 100), cross=0, omitted=False):
+    paths = {'p': {'id': 'p', 'points': [[0, 0], [50, mid], [50 + gap, mid], [100, 0]]}, 'b': {'id': 'b', 'points': [[100, 0], [100, 50], [0, 50], [0, 0]]}}
+    if cross:
+        paths['c'] = {'id': 'c', 'points': [[20, -cross], [30, -cross]]}
+    refs = []
+    for key, path in paths.items():
+        for i in range(len(path['points']) - 1):
+            if path['points'][i] == path['points'][i + 1]:
+                continue
+            refs.append({'path_id': key, 'segment_index': i, 't0': 0, 't1': 1})
+    edge = {'a': [axis[0], 0], 'b': [axis[1], 0], 'fragments': [{'path_id': 'p', 'segment_index': i, 't0': 0, 't1': 1} for i in ([0] if omitted else [0, 2])]}
+    return (edge, {'fragments': refs}, paths)
+
+class QuantizedFoldValidationTests(unittest.TestCase):
+
+    def test_true_bent_fold(self):
+        v = _validate_fold_edge(*quantized_fixture())
+        self.assertAlmostEqual(v['body_tol'], 0.025001)
+        self.assertEqual(len(v['fragments']), 2)
+
+    def test_gap_not_allowed(self):
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(*quantized_fixture(gap=0.001))
+
+    def test_out_of_side_limit(self):
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(*quantized_fixture(cross=0.05))
+
+    def test_missing_piece(self):
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(*quantized_fixture(omitted=True))
+
+    def test_partial_axis(self):
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(*quantized_fixture(axis=(0, 50)))
+
+    def test_seam_keeps_zero_body(self):
+        edge, candidate, lookup = quantized_fixture()
+        candidate['fragments'] = [f for f in candidate['fragments'] if f['path_id'] == 'p']
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(edge, candidate, lookup)
+
+    def test_undeclared_near_axis_support(self):
+        edge, candidate, lookup = quantized_fixture()
+        lookup['parallel'] = {'id': 'parallel', 'points': [[0, 0.012], [100, 0.012]]}
+        candidate['fragments'].append({'path_id': 'parallel', 'segment_index': 0, 't0': 0, 't1': 1})
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(edge, candidate, lookup)
+
+    def test_shallow_mark_leaving_grid_band_must_be_retained(self):
+        edge, candidate, lookup = quantized_fixture()
+        lookup['mark'] = {'id': 'mark', 'points': [[25, 0.01], [75, 0.3]]}
+        interval = {'path_id': 'mark', 'segment_index': 0, 't0': 0, 't1': 1}
+        candidate['fragments'].append(interval)
+        _validate_fold_edge(edge, candidate, lookup)
+        edge['fragments'].append({**interval, 't1': 0.02})
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(edge, candidate, lookup)
+
+    def test_slanted_full_path_cannot_be_sliced_into_support(self):
+        edge, candidate, lookup = quantized_fixture()
+        lookup['cross'] = {'id': 'cross', 'points': [[25, -25], [25, 25]]}
+        candidate['fragments'].append({'path_id': 'cross', 'segment_index': 0, 't0': 0, 't1': 1})
+        edge['fragments'].append({'path_id': 'cross', 'segment_index': 0, 't0': 0.4999, 't1': 0.5001})
+        with self.assertRaises(PatternLayoutExportError):
+            _validate_fold_edge(edge, candidate, lookup)
+class NumericPhaseTest(unittest.TestCase):
+ def test_small_split_boundary(self):
+  source=b'IN;PU0,0;LT3,40;PD400,0,800,0,800,400,0,400,0,0;LT;PU;'
+  r=recognize_source(source);piece=next(p for p in r['pieces'] if p.get('source_closed_path_ids')==['shape-1'])
+  piece['fragments'][0]['t1']=1-2.220446049250313e-16
+  doc={'schema_version':1,'source_sha256':hashlib.sha256(source).hexdigest(),'acknowledged_source_warnings':r['source']['warnings'],'candidates':[piece],'placements':[{'piece_id':piece['id'],'x':0,'y':0}]}
+  one=export_project(source,doc)
+  self.assertIn(b'LT3,40;',one)
+  parsed=parse_plt(one,projection=True)
+  line=[p for p in parsed['shapes'] if p.get('type')=='path' and p.get('source_segment_styles') and p['source_segment_styles'][0]['lt_argument']=='3,40']
+  self.assertEqual(len(line),1)
+  self.assertEqual(len(line[0]['points']),6)
+  sid='p';cp={'id':sid+'::'+piece['id'],'source_id':sid,'fragments':piece['fragments'],'text_ids':[]}
+  multi={'schema_version':1,'sources':[{'id':sid,'sha256':hashlib.sha256(source).hexdigest(),'acknowledged_source_warnings':r['source']['warnings']}],'candidates':[cp],'placements':[{'piece_id':cp['id'],'x':0,'y':0}]}
+  many=export_multi_source_project({sid:source},multi)
+  self.assertIn(b'LT3,40;',many)
+  paths=[p for p in parse_plt(many,projection=True)['shapes'] if p.get('type')=='path']
+  self.assertEqual(len(paths),1)
+ def test_real_discontinuity_must_be_rejected(self):
+  source=b'IN;PU0,0;LT3,40;PD400,0,800,0,800,400,0,400,0,0;LT;PU;'
+  r=recognize_source(source);piece=next(p for p in r['pieces'] if p.get('source_closed_path_ids')==['shape-1'])
+  piece['fragments'][0]['t1']=0.999999
+  doc={'schema_version':1,'source_sha256':hashlib.sha256(source).hexdigest(),'acknowledged_source_warnings':r['source']['warnings'],'candidates':[piece],'placements':[{'piece_id':piece['id'],'x':0,'y':0}]}
+  with self.assertRaises(PatternLayoutExportError) as caught:export_project(source,doc)
+  self.assertEqual(caught.exception.code,'line_type_phase_not_faithful')
+
+
+
+
+def source_evidence_ref(k,i,t0=0,t1=1):return {'path_id':k,'segment_index':i,'t0':t0,'t1':t1}
+def edge_with_marker():
+ lookup={'body':{'id':'body','points':[[0,0],[100,0],[100,60],[0,60],[0,0]]},'mark':{'id':'mark','points':[[50,0],[50,-2]]}}
+ candidate={'fragments':[source_evidence_ref('body',i) for i in range(4)]+[source_evidence_ref('mark',0)]}
+ edge={'a':[0,0],'b':[100,0],'fragments':[source_evidence_ref('body',0)]}
+ return edge,candidate,lookup
+
+class SourceBodyEvidenceTest(unittest.TestCase):
+ def test_markings_preserved_unfold_only(self):
+  edge,candidate,lookup=edge_with_marker()
+  v=_validate_fold_edge(edge,candidate,lookup,allow_markings=True)
+  self.assertNotIn(('mark',0),v['skip'])
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,lookup)
+ def test_true_body_crossing_rejects(self):
+  edge,candidate,lookup=edge_with_marker()
+  lookup['body']['points']=[[0,0],[100,0],[100,-40],[0,-40],[0,0],[0,60],[100,60],[100,0]]
+  candidate['fragments']=[source_evidence_ref('body',i) for i in range(7)]
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,lookup,allow_markings=True)
+ def test_fake_partial_near_axis(self):
+  edge,candidate,lookup=edge_with_marker()
+  edge['a']=[25,0];edge['b']=[75,0];edge['fragments']=[source_evidence_ref('body',0,.25,.75)]
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,lookup,allow_markings=True)
+ def test_overlap_physically_continuous(self):
+  lookup={'one':{'id':'one','points':[[0,0],[50.025,0]]},'two':{'id':'two','points':[[50,0],[100,0]]},'body':{'id':'body','points':[[100,0],[100,60],[0,60],[0,0]]}}
+  candidate={'fragments':[source_evidence_ref('one',0),source_evidence_ref('two',0)]+[source_evidence_ref('body',i) for i in range(3)]}
+  edge={'a':[0,0],'b':[100,0],'fragments':[source_evidence_ref('one',0),source_evidence_ref('two',0)]}
+  result=_validate_fold_edge(edge,candidate,lookup,allow_markings=True)
+  self.assertEqual(len(result['skip']),2)
+ def test_near_gap_cannot_be_joined(self):
+  lookup={'one':{'id':'one','points':[[0,0],[50,0]]},'two':{'id':'two','points':[[50.001,0],[100,0]]},'body':{'id':'body','points':[[100,0],[100,60],[0,60],[0,0]]}}
+  candidate={'fragments':[source_evidence_ref('one',0),source_evidence_ref('two',0)]+[source_evidence_ref('body',i) for i in range(3)]}
+  edge={'a':[0,0],'b':[100,0],'fragments':[source_evidence_ref('one',0),source_evidence_ref('two',0)]}
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,lookup,allow_markings=True)
+
+
+
+
+def source_security_ref(k,i):return {'path_id':k,'segment_index':i,'t0':0,'t1':1}
+class FoldEvidenceSecurityTests(unittest.TestCase):
+ def test_shallow_exact_start_segment_rejected_on_export(self):
+  p={'id':'body','points':[[0,0],[50,0],[100,.32],[100,50],[0,50],[0,0]]}
+  candidate={'fragments':[source_security_ref('body',i) for i in range(5)]}
+  edge={'a':[0,0],'b':[50,0],'fragments':[source_security_ref('body',0)]}
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,{'body':p},allow_markings=True)
+ def test_two_closed_bodies_on_opposite_sides_rejected(self):
+  top={'id':'top','points':[[0,0],[100,0],[100,50],[0,50],[0,0]]}
+  bottom={'id':'bottom','points':[[0,0],[100,0],[100,-50],[0,-50],[0,0]]}
+  candidate={'fragments':[source_security_ref(k,i) for k in ('top','bottom') for i in range(4)]}
+  edge={'a':[0,0],'b':[100,0],'fragments':[source_security_ref('top',0),source_security_ref('bottom',0)]}
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,{'top':top,'bottom':bottom},allow_markings=True)
+ def test_direct_mark_crossing_axis_rejected(self):
+  body={'id':'body','points':[[0,0],[100,0],[100,50],[0,50],[0,0]]}
+  cross={'id':'cross','points':[[20,-2],[20,5]]}
+  candidate={'fragments':[source_security_ref('body',i) for i in range(4)]+[source_security_ref('cross',0)]}
+  edge={'a':[0,0],'b':[100,0],'fragments':[source_security_ref('body',0)]}
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,candidate,{'body':body,'cross':cross},allow_markings=True)
+
+
+def corner_evidence_setup(pts):
+ path={'id':'body','points':pts}
+ refs=[{'path_id':'body','segment_index':i,'t0':0,'t1':1} for i in range(len(pts)-1)]
+ return {'a':[0,0],'b':[100,0],'fragments':[refs[0]]},{'fragments':refs},{'body':path}
+class CurveTangentTest(unittest.TestCase):
+ def test_continuous_rounded_end_must_be_rejected(self):
+  edge,cand,lookup=corner_evidence_setup([[0,0],[100,0],[102,.1],[104,.31],[106,.63],[106,50],[0,50],[0,0]])
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,cand,lookup,allow_markings=True)
+ def test_rounded_end_with_repeated_closure_vertex_rejected(self):
+  pts=[[100,0],[100,0],[102,.1],[104,.31],[106,.63],[106,50],[0,50],[0,0],[100,0]]
+  edge,cand,lookup=corner_evidence_setup(pts)
+  edge['fragments']=[cand['fragments'][-1]]
+  with self.assertRaises(PatternLayoutExportError):_validate_fold_edge(edge,cand,lookup,allow_markings=True)
+ def test_isolated_shallow_corner_is_kept(self):
+  edge,cand,lookup=corner_evidence_setup([[0,0],[100,0],[120,1.05],[140,2.1],[140,50],[0,50],[0,0]])
+  result=_validate_fold_edge(edge,cand,lookup,allow_markings=True)
+  self.assertEqual(len(result['skip']),1)
 
 
 if __name__ == '__main__':
