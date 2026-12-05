@@ -23,7 +23,7 @@ from .services.plt_parser import parse_plt
 from .services.pdf_renderer import measure_display_bounds
 from .services.pdf_to_pdf import SINGLE_PAGE_PAPER_SIZE, SUPPORTED_PAPER_SIZES, pdf_page_count
 from .services.pdf_to_plt import (
-    DEFAULT_PDF_TO_PLT_LINE_WIDTH_MM, parse_preserve_outer_edges,
+    DEFAULT_PDF_TO_PLT_LINE_WIDTH_MM, parse_pdf_boolean, parse_preserve_outer_edges,
     read_pdf_layout_metadata, validate_metadata_mode, load_fitz, transparent_preview,
 )
 from .job_queue import (
@@ -264,6 +264,7 @@ def job_response(record):
         elif record.get('job_type') == 'pdf_preview':
             preview_id = record['job_id']
             response['status'] = 'preview_ready'
+            response['supports_simple_mode'] = True
             response['preview_id'] = preview_id
             response['pages'] = [
                 {
@@ -1220,6 +1221,7 @@ def parse_pdf_render_options(form):
         'page_slots': page_slots,
         'output_rotation': output_rotation,
         'metadata_mode': form.get('metadata_mode'),
+        **({'simple_mode': True} if parse_pdf_boolean('simple_mode', form.get('simple_mode', False)) else {}),
         'preserve_outer_edges': parse_preserve_outer_edges(form.get('preserve_outer_edges', False)),
     }
 

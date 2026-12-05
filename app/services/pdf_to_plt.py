@@ -127,12 +127,16 @@ def validate_metadata_mode(mode, embedded_layout):
 
 
 def parse_preserve_outer_edges(value=False):
+    return parse_pdf_boolean('preserve_outer_edges', value)
+
+
+def parse_pdf_boolean(name, value):
     """Accept only booleans or their HTTP true/false spellings."""
     if type(value) is bool:
         return value
     if isinstance(value, str) and value.lower() in {'true', 'false'}:
         return value.lower() == 'true'
-    raise ValueError('preserve_outer_edges 只支持 true 或 false')
+    raise ValueError(f'{name} 只支持 true 或 false')
 
 
 class OutputSegmentLimit(ValueError):
@@ -152,6 +156,7 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None, *, merge_o
     margin_mm = clamp(float(options.get('margin_mm', 0)), 0, 100)
     crop_margins = parse_crop_margins(options)
     preserve_outer_edges = parse_preserve_outer_edges(options.get('preserve_outer_edges', False))
+    simple_mode = parse_pdf_boolean('simple_mode', options.get('simple_mode', False))
     rows = positive_int(options.get('rows', 1), 'rows')
     columns = positive_int(options.get('columns', 1), 'columns')
     order = options.get('order', 'row') if options.get('order', 'row') in {'row', 'column'} else 'row'
@@ -211,6 +216,16 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None, *, merge_o
         extraction = dict(ignore_internal_guides=bool(embedded_layout),
                           ignore_crop_guides=metadata_mode != 'current',
                           preserve_outer_edges=preserve_outer_edges)
+        if simple_mode:
+            # Page slots, neighbours, selected crops and sheet orientation are
+            # already fixed. Keep print marks available to the layout analysis.
+            # Do not spend the final output's segment budget expanding discarded
+            # strokes while materializing that layout.
+            from .pdf_print_marks import confirmed_marks_for_layout
+            from .pdf_print_text import detect_print_text
+            print_marks = confirmed_marks_for_layout(document, page_cells)
+            extraction['print_marks'] = print_marks
+            extraction['print_text'] = detect_print_text(document, page_cells, fitz)
         gap_units = round(margin_mm * units_per_inch / 25.4)
         merged_overlaps = False
         try:
@@ -301,9 +316,23 @@ def convert_pdf_to_plt(source, options=None, path_postprocessor=None, *, merge_o
         output_height,
         output_rotation,
     )
+    counts = {}
+    if simple_mode:
+        from collections import Counter
+        counts = Counter(kind for marks in print_marks.values() for kind in marks.values())
+        for page in pages.values():
+            counts.update(page.get('removed_text', ()))
     validate_generated_plt(output_paths, units_per_inch)
     plt = serialize_hpgl(output_paths, units_per_inch, line_width_mm)
     return plt, {
+        **({'simplification': {
+            'removed_objects': sum(counts.values()),
+            'by_kind': dict(counts),
+            'output_segments': sum(
+                (round(a['x']), round(a['y'])) != (round(b['x']), round(b['y']))
+                for shape in output_paths for a, b in zip(shape, shape[1:])
+            ),
+        }} if simple_mode else {}),
         'page_count': page_count,
         'selected_count': len(enabled_pages),
         'empty_cells': max(rows * columns - len(enabled_pages), 0),
@@ -560,20 +589,38 @@ def layout_page_offsets(page_cells, rows, tile_width, tile_height, gap_units, ex
 
 def extract_layout_pages(document, page_crops, units_per_inch, fitz, remaining_segments, *,
                          ignore_internal_guides, ignore_crop_guides, preserve_outer_edges,
-                         merge_offsets=None):
+                         merge_offsets=None, print_marks=None, print_text=None):
     pages = {}
     seen_edges = set() if merge_offsets is not None else None
     for index, (crop, base_crop) in page_crops.items():
+        source_page = document.load_page(index)
+        overlap_options = ({'seen_edges': seen_edges, 'page_offset': merge_offsets[index]}
+                           if merge_offsets is not None else {})
         page = _extract_page(
-            document.load_page(index), units_per_inch, fitz, remaining_segments, crop,
+            source_page, units_per_inch, fitz, remaining_segments, crop,
+            **({'excluded_seqnos': print_marks.get(index, {})} if print_marks is not None else {}),
             ignore_internal_guides=ignore_internal_guides,
             ignore_crop_guides=ignore_crop_guides,
             **({'guide_crop_rect': base_crop, 'respect_native_clips': True}
                if preserve_outer_edges else {}),
-            **({'seen_edges': seen_edges, 'page_offset': merge_offsets[index]}
-               if merge_offsets is not None else {}),
+            **overlap_options,
         )
         remaining_segments -= sum(len(shape) - 1 for shape in page['shapes'])
+        if print_marks is not None and page['source_type'] == 'vector':
+            # Raw PDF text is separate from get_drawings(). Keep annotations on
+            # mixed vector/text pages; pure text/image pages already use tracing.
+            from .pdf_plot_text import text_outline_page
+            page['removed_text'] = []
+            text = text_outline_page(source_page, fitz, print_text.get(index), page['removed_text'])
+            if text is not None:
+                owner, text_page = text
+                with owner:
+                    letters = _extract_page(
+                        text_page, units_per_inch, fitz, remaining_segments, crop,
+                        ignore_crop_guides=False, respect_native_clips=True, **overlap_options,
+                    )
+                remaining_segments -= sum(len(shape)-1 for shape in letters['shapes'])
+                page['shapes'].extend(letters['shapes'])
         if remaining_segments < 0:
             raise OutputSegmentLimit()
         pages[index] = page
@@ -611,6 +658,7 @@ def _extract_page(
     respect_native_clips=False,
     seen_edges=None,
     page_offset=(0, 0),
+    excluded_seqnos=None,
 ):
     crop_rect = crop_rect or fitz.Rect(0, 0, page.rect.width, page.rect.height)
     page_width = crop_rect.width * units_per_inch / 72
@@ -629,6 +677,8 @@ def _extract_page(
 
     seen_items = set() if merge_overlaps else None
     for drawing, visible_crop in visible_drawings:
+        if excluded_seqnos and drawing.get('seqno') in excluded_seqnos:
+            continue
         if respect_native_clips:
             # A fully transparent or pure white fill without a stroke has
             # no ink in the preview. Keep near-white fills: they can still
