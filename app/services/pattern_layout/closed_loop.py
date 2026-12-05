@@ -77,21 +77,27 @@ def build_geometry(paths,width,height,units,*,include_full_support_audit=True,in
     else:
         lines={p['id']:path_index.lines[idx] for idx,p in enumerate(paths) if path_index.lines[idx] is not None}
     byid={p['id']:p for p in paths};loops=[]
+    loops_by_bounds=collections.defaultdict(list)
     for pid,line in lines.items():
         if line.is_ring and line.is_valid:
             poly=Polygon(line)
             if poly.is_valid and poly.area>eps**2:
-                existing=next((l for l in loops if l['poly'].equals(poly)),None)
+                bucket=loops_by_bounds[poly.bounds]
+                existing=next((l for l in bucket if l['poly'].equals(poly)),None)
                 if existing:existing['source_ids'].append(pid)
-                else:loops.append({'poly':poly,'source_ids':[pid],'kind':'original_closed_path','id':f'L{len(loops)+1:04d}'})
+                else:
+                    entry={'poly':poly,'source_ids':[pid],'kind':'original_closed_path','id':f'L{len(loops)+1:04d}'}
+                    bucket.append(entry)
+                    loops.append(entry)
     # 只有近整图四边的精确源矩形、多个独立主体见证且无真实共边，才单列疑框。
     frames=[]
     for l in loops:
         p=l['poly'];x0,y0,x1,y1=p.bounds
         near=width>0 and height>0 and max(abs(x0),abs(width-x1))<=width*PARAMS['frame_boundary_fraction'] and max(abs(y0),abs(height-y1))<=height*PARAMS['frame_boundary_fraction']
+        if not near or not p.equals(p.envelope):continue
         witnesses=[q for q in loops if q is not l and q['poly'].area>=PARAMS['frame_body_witness_area_mm2'] and q['poly'].area<p.area and p.covers(q['poly'].representative_point())]
         independent=any(not a['poly'].covers(b['poly']) and not b['poly'].covers(a['poly']) and a['poly'].intersection(b['poly']).area<=eps**2 for i,a in enumerate(witnesses) for b in witnesses[:i]);no_shared=all(p.boundary.intersection(q['poly'].boundary).length<=eps for q in witnesses)
-        if p.equals(p.envelope) and near and independent and no_shared:frames.append(l)
+        if independent and no_shared:frames.append(l)
     frame_ids={id for l in frames for id in l['source_ids']}
     original=[l for l in loops if l not in frames]
     usable,alternatives,discovery=discover(paths,original,frame_ids,PARAMS,eps,

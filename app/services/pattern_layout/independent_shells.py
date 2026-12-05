@@ -2,10 +2,12 @@
 import math
 from functools import lru_cache
 from shapely import STRtree, prepare
+from shapely.errors import GEOSException
 from shapely.geometry import LineString,Polygon,Point,GeometryCollection,box
 from shapely.ops import unary_union,polygonize_full
 from .network_components import ScenarioNetworkCache, partition_network
 from .scenario_coverage import ScenarioCoverage
+from .rectangular_exclusion import RectangularExclusions, rectangle_sides
 
 def polygon_parts(g):return [p for p in getattr(g,'geoms',[g]) if p.geom_type=='Polygon' and not p.is_empty]
 def nearby_contains(outer,inner,params):
@@ -155,7 +157,14 @@ def discover(paths,original,frame_ids,params,eps,*,include_full_support_audit=Tr
                     add(poly,'source_subpath_closed_cycle',{'kind':'original_vertex_return_cycle','path_id':source['id'],'source_segment_indices':list(range(i,j))})
             seen[key]=j
     report_progress(on_progress, 'outlines', len(paths), len(paths) + 1)
-    original_roots=[r for r in records if not any(nearby_contains(s['poly'],r['poly'],params) for s in records if s is not r)]
+    # Near-containment with a relative outside tolerance below one requires overlap.
+    record_tree = STRtree([r['poly'] for r in records])
+    original_roots = []
+    for i, record in enumerate(records):
+        neighbors = (record_tree.query(record['poly']) if params['near_containment_relative'] < 1
+                     else range(len(records)))
+        if not any(nearby_contains(records[j]['poly'], record['poly'], params) for j in neighbors if j != i):
+            original_roots.append(record)
     root_anchor_ids={id for r in original_roots for id in r['source_ids']}
     path_ids = tuple(available)
     path_tree = STRtree(list(available.values()))
@@ -233,9 +242,42 @@ def discover(paths,original,frame_ids,params,eps,*,include_full_support_audit=Tr
         available, path_ids, path_tree, non_forest_comps, non_forest_pids, faces, invalid, eps
     )
     all_source_filled = unary_union([Polygon(f.exterior) for f in faces.geoms])
+    compact = not include_research_audits and not include_full_support_audit
+    rectangle_anchors = {}
+    # The index is worthwhile only for dense sets of rectangular anchors. All
+    # other shapes, diagnostic runs and numerically ambiguous networks use GEOS.
+    if (compact and len(scenarios) >= 32 and not scenario_network.fallback_full
+            and not len(invalid.geoms) and scenario_coverage.original_coverage is not None):
+        for key in root_anchor_ids:
+            sides = rectangle_sides(available.get(key))
+            if sides:
+                rectangle_anchors[key] = sides
+        if len(rectangle_anchors) < 32:
+            rectangle_anchors.clear()
+
+    rect_checks = None
+    def known_shell(poly):
+        return any(r['poly'].equals(poly) for r in records_by_bounds.get(poly.bounds, ()))
+
     for scenario_index, (name,excluded) in enumerate(scenarios):
         if excluded:
             work = {pid:line for pid,line in available.items() if pid not in excluded}
+            pid = next(iter(excluded)) if len(excluded) == 1 else None
+            if pid in rectangle_anchors:
+                try:
+                    if rect_checks is None:
+                        baseline, invalid_count = scenario_network.scenario_filled_and_invalid(frozenset())
+                        if invalid_count or not baseline.equals(all_source_filled):
+                            rectangle_anchors.clear()
+                        else:
+                            rect_checks = RectangularExclusions(available, path_ids, path_tree, faces,
+                                polygon_parts(baseline), original_roots, known_shell, borrows_edge, eps)
+                    if rect_checks is not None and rect_checks.redundant(
+                            pid, rectangle_anchors[pid], scenario_coverage.for_paths(work, excluded)):
+                        report_progress(on_progress, 'scenarios', scenario_index + 1, len(scenarios))
+                        continue
+                except GEOSException:
+                    rectangle_anchors.clear()
             filled, bad_count = scenario_network.scenario_filled_and_invalid(excluded)
             legacy_cover = unary_union(list(work.values())).buffer(eps) if include_full_support_audit else None
         else:
@@ -253,6 +295,8 @@ def discover(paths,original,frame_ids,params,eps,*,include_full_support_audit=Tr
         if legacy_cover is not None:
             prepare(legacy_cover)
         for poly in polygon_parts(filled):
+            if compact and known_shell(poly):
+                continue
             boundary = poly.boundary
             support_gap = uncovered_length(boundary)
             if include_research_audits or include_full_support_audit:
@@ -267,9 +311,8 @@ def discover(paths,original,frame_ids,params,eps,*,include_full_support_audit=Tr
             else:
                 support_record = None
             if support_gap>eps:continue
-            valid,ids,missing=complete_path_support(poly,excluded)
             # 未排除任何锚时只放行完整原path链支持的壳；其他只作混合观察。
-            if not excluded and not valid:continue
+            if not excluded and not complete_path_support(poly,excluded)[0]:continue
             # 剩余壳若仍借多个现有独立outer作外围，不因换场景就整体放行。
             if borrows_edge(poly, excluded):continue
             if include_research_audits:
@@ -296,9 +339,10 @@ def discover(paths,original,frame_ids,params,eps,*,include_full_support_audit=Tr
     # 每个原子闭面都留账；不能区分的借边小片/假口采用同等级待核，不按面积决定真假。
     alt_buckets={}
     for a in alternatives:alt_buckets.setdefault(tuple(a['poly'].bounds),[]).append(a)
+    active_tree = STRtree([r['poly'] for r in active])
     for f in atomic:
         poly=f['poly'];key=tuple(poly.bounds)
-        if any(r['poly'].covers(poly) for r in active):continue
+        if active_tree.query(poly, predicate='covered_by').size:continue
         if any(a['poly'].equals(poly) for a in alt_buckets.get(key,[])):continue
         item={'poly':poly,'source_ids':[],'kind':'source_backed_closed_face_needs_review','id':f'FACE{f["face_index"]:04d}','reason':'source_support_dependency','proof_level':'source_backed_but_independent_ownership_unproved','proofs':[{'kind':'atomic_face_boundary_only','face_index':f['face_index'],'complete_path_boundary':f['independent_complete_paths']}]}
         alternatives.append(item);alt_buckets.setdefault(key,[]).append(item)
