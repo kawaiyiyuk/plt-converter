@@ -9,6 +9,16 @@ from app.services.pattern_layout.closed_loop import interval_parts
 from app.services.pattern_layout_api import recognize_source
 
 class PatternLayoutSpeedupTests(unittest.TestCase):
+    def test_far_gap_excludes_remote_paths_from_compact_recheck(self):
+        from app.services.pattern_layout.scenario_coverage import ScenarioCoverage
+        covers={'outer':box(-1,-1,11,1), 'half':box(-1,-1,5,1), 'remote':box(20,20,21,21)}
+        coverage=ScenarioCoverage(covers,0.01)
+        with patch('app.services.pattern_layout.scenario_coverage.unary_union',wraps=unary_union) as merge:
+            gap=coverage.for_paths(['half','remote'],{'outer'})(LineString([(0,0),(10,0)]))
+            self.assertEqual(gap,5.0)
+            self.assertTrue(all(len(call.args[0])<=1 for call in merge.call_args_list), 'remote buffer unnecessarily recomputed')
+
+
     def test_known_segment_length_skips_clipping_geometry_outside_piece(self):
         region = box(0, 0, 10, 10)
         eps = 1e-9

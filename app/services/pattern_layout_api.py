@@ -13,7 +13,11 @@ from .pattern_layout.parse_source import layout_parse_flags, parse
 from .pattern_layout.closed_loop import build_geometry, interval_parts, bounds_of_points, PARAMS
 from .pattern_layout.fragment_index import PathSpatialIndex
 from .pattern_layout.independent_shells import report_progress
-from .pattern_layout.near_closed_strokes import discover_multi_stroke_alternatives, source_contour_fragments
+from .pattern_layout.near_closed_strokes import (
+    RECOVERED_OUTER_ISSUE, discover_multi_stroke_alternatives,
+    discover_recovered_outer_alternatives, recover_source_shell, recovered_contour_fragments,
+    source_contour_fragments,
+)
 from .pattern_layout.short_stroke_tips import short_tip_outline
 from .pattern_layout.layout_marker_v5 import classify_layout_markers
 
@@ -126,9 +130,14 @@ def recognize_source(raw, name='source.plt', *, include_full_support_audit=True,
     excluded = {path_id for candidate in alternatives for path_id in candidate.get('source_closed_path_ids', [])}
     strict_params = {**PARAMS, 'multi_stroke_join_tolerance_mm': .1}
     joined = discover_multi_stroke_alternatives(paths, excluded, eps, strict_params, path_index=path_index)
+
+    # 微小回折找回的拼环只作追加，不参与既有的去重和短端线覆盖判断。
+    def reordered_overlap(candidate):
+        return any(issue.get('seam_overlap_reordered') for issue in candidate['issues'])
+
     if recognition_mode == 'relaxed':
         members = {frozenset(candidate['source_closed_path_ids']) for candidate, _ in joined}
-        existing_polys = [poly for _, poly in joined]
+        existing_polys = [poly for candidate, poly in joined if not reordered_overlap(candidate)]
         for existing in result['pieces']:
             outer = existing.get('outer')
             if isinstance(outer, list) and len(outer) >= 3:
@@ -151,14 +160,17 @@ def recognize_source(raw, name='source.plt', *, include_full_support_audit=True,
             candidate['issues'].insert(0, {'code': 'relaxed_stroke_join_needs_review', 'tolerance_mm': 1.0})
             joined.append((candidate, poly))
             members.add(identity)
-            existing_polys.append(poly)
-    result['pieces'].extend(candidate for candidate, _ in joined)
+            if not reordered_overlap(candidate):
+                existing_polys.append(poly)
+    result['pieces'].extend(candidate for candidate, _ in joined if not reordered_overlap(candidate))
     # 兼容短端线作为新增备选追加，已有候选的分类、顺序与原段保持。
-    def add_source_alternative(path, poly, outer, contour_issues):
-        fragments = source_contour_fragments(paths, {path['id']}, poly, eps, path_index=path_index)
-        candidate_id = 'S-' + path['id']
+    def add_source_alternative(path, poly, outer, contour_issues, *, prefix='S-', bounds=None, fragments=None):
+        if fragments is None:
+            fragments = source_contour_fragments(paths, {path['id']}, poly, eps, path_index=path_index)
+        candidate_id = prefix + path['id']
         alternatives.append({'id': candidate_id, 'status': 'independent_source_contour_needs_review',
-                             'bounds': bounds_of_points(path['points']), 'outer': outer, 'fragments': fragments,
+                             'bounds': bounds_of_points(outer if bounds is None else bounds),
+                             'outer': outer, 'fragments': fragments,
                              'source_closed_path_ids': [path['id']], 'semantic_piece_verified': False,
                              'content_complete_for_region': True,
                              'issues': contour_issues + [{'code': 'interior_geometry_may_include_other_real_pieces_or_sizes'},
@@ -180,8 +192,71 @@ def recognize_source(raw, name='source.plt', *, include_full_support_audit=True,
         poly, gap, tip_sides = recognized
         add_source_alternative(path, poly, [list(point) for point in poly.exterior.coords], [{
             'code': 'source_short_tip_separated_for_recognition', 'sides': tip_sides, 'gap_mm': gap,
-        }])
+        }], bounds=path['points'])
     result['pieces'].extend(alternatives[previous_alternative_count:])
+    result['pieces'].extend(candidate for candidate, _ in joined if reordered_overlap(candidate))
+    if recognition_mode == 'relaxed':
+        # 额外的识别轮廓独立追加，严格及既有宽松候选保留原顺序。
+        old_candidates = list(result['pieces'])
+        frame_or_auxiliary_ids = main_frame_ids | {
+            pid for c in result['auxiliary'] for pid in c.get('source_closed_path_ids', ())
+        }
+        valid_polys = []
+        for candidate in old_candidates:
+            if candidate.get('outer') and len(candidate['outer']) >= 3:
+                poly = Polygon(candidate['outer'])
+                if poly.is_valid:
+                    valid_polys.append(poly)
+
+        def repeats_existing(poly):
+            x0, y0, x1, y1 = poly.bounds
+            return any(max(abs(a - b) for a, b in zip(existing.bounds, (x0, y0, x1, y1))) <= .1
+                       and existing.hausdorff_distance(poly) <= .1 for existing in valid_polys)
+
+        def has_frame_evidence(poly, all_polys):
+            x0, y0, x1, y1 = poly.bounds
+            width, height = m['width_mm'], m['height_mm']
+            fraction = PARAMS['frame_boundary_fraction']
+            if (max(x0, width - x1) > width * fraction
+                    or max(y0, height - y1) > height * fraction
+                    or poly.area < (x1 - x0) * (y1 - y0) * PARAMS['frame_min_envelope_fill']):
+                return False
+            witnesses = [p for p in all_polys if PARAMS['frame_body_witness_area_mm2'] <= p.area < poly.area
+                         and poly.covers(p.representative_point())]
+            return any(not a.covers(b) and not b.covers(a) and a.intersection(b).area <= eps * eps
+                       for i, a in enumerate(witnesses) for b in witnesses[:i])
+
+        recovered = discover_recovered_outer_alternatives(
+            paths, excluded | frame_or_auxiliary_ids, eps, 1 / units, strict_params,
+            skip_identities={frozenset(c.get('source_closed_path_ids', ())) for c in old_candidates},
+            path_index=path_index,
+        )
+        for candidate, poly in recovered:
+            candidate['issues'].insert(0, {'code': 'relaxed_stroke_join_needs_review', 'tolerance_mm': .1})
+
+        old_contours = {candidate['id']: candidate for candidate in old_candidates}
+        for path in paths:
+            if path['id'] in frame_or_auxiliary_ids:
+                continue
+            old = old_contours.get('S-' + path['id'])
+            if old is None or not any(issue['code'] == 'source_self_intersection_region_ambiguous'
+                                      for issue in old['issues']):
+                continue
+            poly = recover_source_shell([path['points']], strict_params['multi_stroke_join_tolerance_mm'], eps)
+            if poly is None or poly.area < PARAMS['min_candidate_area_mm2']:
+                continue
+            fragments = recovered_contour_fragments({path['id']}, poly, eps, 1 / units, path_index)
+            add_source_alternative(path, poly, [list(point) for point in poly.exterior.coords],
+                                   [{'code': RECOVERED_OUTER_ISSUE}], prefix='SOR-', fragments=fragments)
+            recovered.append((alternatives[-1], poly))
+
+        # 框线证据取自全部原有和新恢复的轮廓，避免按下笔顺序漏判。
+        all_polys = valid_polys + [poly for _, poly in recovered]
+        for candidate, poly in recovered:
+            if repeats_existing(poly) or has_frame_evidence(poly, all_polys):
+                continue
+            result['pieces'].append(candidate)
+            valid_polys.append(poly)
     result.update(schema_version=1, paths=paths,
                   source={'sha256': hashlib.sha256(raw).hexdigest(), 'name': name, 'width_mm': m['width_mm'], 'height_mm': m['height_mm'],
                           'units_per_mm': units, 'raw_bounds': [m['min_x'],m['min_y'],m['max_x'],m['max_y']], 'warnings': parsed['warnings'],

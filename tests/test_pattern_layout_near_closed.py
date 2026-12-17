@@ -200,6 +200,28 @@ class MultiStrokeNearClosedContourTests(unittest.TestCase):
 
 
 class RelaxedModeNearClosedContourTests(unittest.TestCase):
+    def test_branch_recovery_keeps_only_ring_strokes_and_preserves_strict(self):
+        # A spur at EACH join. Neither end alone resolves the loop.
+        raw = (b'IN;SP1;PA;PU0,0;PD4000,0,4000,2397;PU4000,2400;PD0,2400,0,3;'
+               b'PU4001,2397;PD4500,2200;PU-1,3;PD-400,500;PU400,400;PD800,500;PU;PG;')
+        strict = recognize_source(raw)
+        self.assertFalse(any(c['id'].startswith('SJ') for c in strict['pieces']))
+        result = recognize_source(raw, recognition_mode='relaxed')
+        traced = [p for p in result['pieces'] if any(i['code']=='branch_ring_needs_review' for i in p.get('issues', []))]
+        self.assertEqual(len(traced), 1)
+        piece = traced[0]
+        self.assertEqual(set(piece['source_closed_path_ids']), {'shape-1','shape-2'})
+        self.assertEqual(set(f['path_id'] for f in piece['fragments']), {'shape-1','shape-2','shape-5'})
+        self.assertEqual(strict['paths'], result['paths'])
+        self.assertEqual(piece['status'], INDEPENDENT_STATUS)
+
+    def test_branch_recovery_skips_open_or_competing_loops(self):
+        for raw in (b'IN;PU0,0;PD4000,0;PU4000,3;PD4000,2000;PU4000,2002;PD0,2000;PU;',
+                    b'IN;PU0,0;PD4000,0,4000,2397;PU4000,2400;PD0,2400,0,3;PU4001,2397;PD4100,2500,-400,2500,-1,3;PU;'):
+            result = recognize_source(raw, recognition_mode='relaxed')
+            self.assertFalse(any(i['code']=='branch_ring_needs_review' for c in result['pieces'] for i in c.get('issues', [])))
+
+
     def test_0_625mm_gap_recovers_in_relaxed_1mm_mode_only(self):
         # 两段 100mm×60mm 矩形，一端留 0.625mm (25 绘图单位) 断口
         raw = b'IN;SP1;PA;PU0,0;PD4000,0,4000,2375;PU4000,2400;PD0,2400,0,0;PU;PG;'

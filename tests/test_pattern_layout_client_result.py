@@ -47,6 +47,13 @@ class ClientResultVerificationTests(unittest.TestCase):
         with self.assertRaises(ClientResultError) as raised:verify_client_result(SOURCE,payload)
         self.assertEqual(raised.exception.code,code)
 
+    def test_source_mode_survives_project_save_and_old_payloads_still_work(self):
+        self.assertNotIn('recognition_mode',verify_client_result(SOURCE,self.payload)['source'])
+        self.payload['source']['recognition_mode']='relaxed'
+        self.assertEqual(verify_client_result(SOURCE,self.payload)['source'].get('recognition_mode'),'relaxed')
+        self.payload['source']['recognition_mode']='invalid'
+        self.assert_error(self.payload,'client_result_invalid')
+
     def test_server_and_browser_result_round_trip_and_resources_match(self):
         verified=verify_client_result(SOURCE,self.payload)
         self.assertEqual({c['id'] for c in verified['pieces']+verified['auxiliary']},{c['id'] for c in self.result['pieces']+self.result['auxiliary']})

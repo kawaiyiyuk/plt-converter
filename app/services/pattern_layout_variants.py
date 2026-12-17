@@ -100,5 +100,9 @@ def recognize_with_variants(raw,name='source.plt',*,include_full_support_audit=T
     result = recognize_source(raw,name,include_full_support_audit=include_full_support_audit,include_research_audits=include_research_audits,on_progress=on_progress,recognition_mode=recognition_mode)
     report_progress(on_progress, 'variants', 0, 1)
     result = add_rectangle_alternatives(result,include_research_audits=include_research_audits)
+    if recognition_mode == 'relaxed':
+        # 先生成旧版全部备选，保持原有来源、顺序和已保存工程可恢复。
+        from .pattern_layout.source_family import add_source_choices
+        add_source_choices(result)
     report_progress(on_progress, 'variants', 1, 1)
     return result

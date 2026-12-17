@@ -11,6 +11,7 @@ from collections import defaultdict
 _CANDIDATE_OPTIONAL_FIELDS = (
     'text_ids',
     'parent_candidate_id',
+    'inner_candidate_id',
     'variant_label_cn',
     'loop_id',
     'source_closed_path_ids',
