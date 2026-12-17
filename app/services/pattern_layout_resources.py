@@ -32,7 +32,7 @@ def read_gzip(path):
 
 
 def candidate_metadata(candidate):
-    fields=('id','status','bounds','area_mm2','source_closed_path_ids','semantic_piece_verified','content_complete_for_region','text_ids','variant_label_cn','parent_candidate_id','excluded_rectangle')
+    fields=('id','status','bounds','area_mm2','source_closed_path_ids','semantic_piece_verified','content_complete_for_region','text_ids','variant_label_cn','parent_candidate_id','inner_candidate_id','excluded_rectangle')
     result={key:candidate[key] for key in fields if key in candidate}
     outer=candidate.get('outer',[])
     if len(outer)>=2:
@@ -69,7 +69,7 @@ def write_resources(folder,result,maximum_bytes):
             seen.add(candidate['id'])
             # Detailed issue geometry and all audits remain in audit, not the
             # phone's working set. Source intervals themselves stay unmodified.
-            data={key:candidate[key] for key in ('id','status','bounds','outer','fragments','semantic_piece_verified','content_complete_for_region','text_ids','variant_label_cn','parent_candidate_id','excluded_rectangle') if key in candidate}
+            data={key:candidate[key] for key in ('id','status','bounds','outer','fragments','semantic_piece_verified','content_complete_for_region','text_ids','variant_label_cn','parent_candidate_id','inner_candidate_id','excluded_rectangle') if key in candidate}
             if 'fragments' in data:
                 data['fragments']=[dict(f,preview_phase_mm=phases[f['path_id']][f['segment_index']]+f['t0']*math.dist(*source_paths[f['path_id']]['points'][f['segment_index']:f['segment_index']+2])) for f in data['fragments']]
             data['issue_codes']=candidate_metadata(candidate)['issue_codes']

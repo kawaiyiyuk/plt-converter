@@ -55,9 +55,16 @@ class ScenarioCoverage:
                         # threshold, where floating-point differences can matter.
                         if covered or gap > 2 * self.eps:
                             return gap
-                    elif unary_union([self.path_covers[pid] for pid in touching
-                                      if pid not in excluded]).covers(boundary):
-                        return 0.0
+                    else:
+                        # Only buffers that touch the boundary can cover it.
+                        # Near the tolerance we still run the original full union.
+                        local = unary_union([self.path_covers[pid] for pid in touching
+                                             if pid not in excluded])
+                        if local.covers(boundary):
+                            return 0.0
+                        local_gap = boundary.difference(local).length
+                        if local_gap > 2 * self.eps:
+                            return local_gap
                 except GEOSException:
                     # A failed shortcut leaves the reference operation in charge.
                     pass

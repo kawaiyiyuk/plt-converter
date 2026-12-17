@@ -23,7 +23,7 @@ MAX_OUTER_POINTS=50000
 ID_PATTERN=re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 HEX64_PATTERN=re.compile(r'^[0-9a-f]{64}$')
 RUNTIME_FIELDS=('pyodide','python','numpy','shapely','geos')
-CANDIDATE_OPTIONAL=('parent_candidate_id','variant_label_cn','loop_id','source_closed_path_ids','area_mm2','excluded_rectangle','content_complete_for_region')
+CANDIDATE_OPTIONAL=('parent_candidate_id','inner_candidate_id','variant_label_cn','loop_id','source_closed_path_ids','area_mm2','excluded_rectangle','content_complete_for_region')
 
 
 class ClientResultError(ValueError):
@@ -144,6 +144,7 @@ def verify_client_result(raw_plt,payload):
         for key in CANDIDATE_OPTIONAL:
             if key not in candidate:continue
             value=candidate[key]
+            if key=='inner_candidate_id' and (not isinstance(value,str) or not ID_PATTERN.fullmatch(value)):invalid('inner_candidate_id无效')
             if key=='parent_candidate_id' and not isinstance(value,str):invalid('parent_candidate_id无效')
             if key=='variant_label_cn' and (not isinstance(value,str) or len(value)>64):invalid('variant_label_cn无效')
             if key=='loop_id' and not is_scalar(value):invalid('loop_id无效')
@@ -166,5 +167,10 @@ def verify_client_result(raw_plt,payload):
                       'engine_version':ENGINE_VERSION,'runtime_version':runtime_version_value,
                       'recognition_origin':'browser','server_verification':'structure_only',
                       'client_runtime':{key:client_runtime[key] for key in RUNTIME_FIELDS},'code_version':code_version}}
+    # Display metadata only. It cannot affect the source parser or verification.
+    if 'recognition_mode' in source:
+        if source['recognition_mode'] not in ('strict', 'relaxed'):
+            invalid('识别模式无效')
+        result['source']['recognition_mode'] = source['recognition_mode']
     result['source'].update(layout_parse_flags(parsed))
     return result
