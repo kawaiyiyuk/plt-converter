@@ -1,5 +1,6 @@
 import json
 import os
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -31,10 +32,10 @@ def _json_request(path, payload, headers=None, *, method='POST'):
     except HTTPError as error:
         try:
             body = json.loads(error.read().decode('utf-8') or '{}')
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, HTTPException, UnicodeDecodeError, json.JSONDecodeError):
             body = {}
         return error.code, body
-    except (URLError, TimeoutError, OSError) as error:
+    except (URLError, OSError, HTTPException, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise BillingRejected('转换计费服务暂时不可用，请稍后重试', 503) from error
 
 
@@ -50,6 +51,7 @@ def authorize_conversion(authorization, request_id, conversion_type, allow_charg
             'request_id': request_id,
             'conversion_type': conversion_type,
             'allow_charge': bool(allow_charge),
+            'bind_reservation': True,
         },
         {'Authorization': authorization},
     )
@@ -121,12 +123,16 @@ def identify_user(authorization):
     return f'user:{user_id}'
 
 
-def release_conversion(user_id, request_id, job_id=None, rollback_completed=False):
+def release_conversion(user_id, request_id, job_id=None, rollback_completed=False, reservation_expires_at=None, reservation_id=None):
     service_token = os.getenv('CONVERSION_SERVICE_TOKEN', '')
     if not service_token:
         return False
     try:
         payload = {'user_id': user_id, 'request_id': request_id, 'job_id': job_id}
+        if reservation_id is not None:
+            payload['reservation_id'] = reservation_id
+        if reservation_expires_at is not None:
+            payload['reservation_expires_at'] = reservation_expires_at
         if rollback_completed:
             payload['rollback_completed'] = True
         status, body = _json_request(
@@ -152,7 +158,27 @@ def release_conversion(user_id, request_id, job_id=None, rollback_completed=Fals
         return False
 
 
-def commit_conversion(user_id, request_id, job_id, completed=False):
+def verify_completed_conversion(user_id, request_id, job_id):
+    """Recover a lost completion reply without consuming a new reservation."""
+    token = os.getenv('CONVERSION_SERVICE_TOKEN', '')
+    if not token:
+        raise BillingRejected('转换计费服务未配置', 503)
+    # Intentionally omit job_id and completed. An older backend must reject
+    # this request as invalid, never treat it as a new admission or charge.
+    status, body = _json_request(
+        '/api/v1/points/conversion/commit',
+        {'user_id': user_id, 'request_id': request_id, 'verify_completed_job_id': job_id},
+        {'X-Conversion-Service-Token': token},
+    )
+    if status == 409:
+        raise BillingRejected('原转换任务未结算或已过期', 409)
+    data = body.get('data') if isinstance(body, dict) and body.get('code', 200) == 200 else None
+    if status != 200 or not isinstance(data, dict) or data.get('completed') is not True:
+        raise BillingRejected('暂时无法核对原转换任务，请稍后重试', 503)
+    return True
+
+
+def commit_conversion(user_id, request_id, job_id, completed=False, reservation_expires_at=None, reservation_id=None):
     service_token = os.getenv('CONVERSION_SERVICE_TOKEN', '')
     if not service_token:
         raise BillingRejected('转换计费服务未配置', 503)
@@ -163,9 +189,15 @@ def commit_conversion(user_id, request_id, job_id, completed=False):
             'request_id': request_id,
             'job_id': job_id,
             'completed': bool(completed),
+            **({'reservation_id': reservation_id} if reservation_id is not None else {}),
+            **({'reservation_expires_at': reservation_expires_at} if reservation_expires_at is not None else {}),
         },
         {'X-Conversion-Service-Token': service_token},
     )
     if status != 200:
+        body = body if isinstance(body, dict) else {}
         raise BillingRejected(body.get('message') or '转换额度提交失败', status, body.get('data'))
-    return body.get('data') or {}
+    data = body.get('data') if isinstance(body, dict) and body.get('code', 200) == 200 else None
+    if not isinstance(data, dict) or data.get('success') is not True:
+        raise BillingRejected('转换计费服务未返回有效确认，请稍后重试', 503)
+    return data

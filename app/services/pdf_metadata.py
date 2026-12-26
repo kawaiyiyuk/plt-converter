@@ -8,6 +8,15 @@ ROUNDTRIP_METADATA_PREFIX = 'FENGRENJIYI_PLT_LAYOUT_V1:'
 MAX_GRID_SIZE = 24
 
 
+def max_roundtrip_drawing_dimension_mm():
+    """读取写入和恢复 PDF 排版元数据共用的尺寸上限。"""
+    try:
+        maximum = float(os.getenv('PLT_MAX_DIMENSION_MM', '10000'))
+    except (TypeError, ValueError):
+        return 10000.0
+    return maximum if math.isfinite(maximum) and maximum >= 100 else 10000.0
+
+
 def encode_pdf_layout_metadata(metadata):
     normalized = normalize_pdf_layout_metadata(metadata)
     payload = json.dumps(
@@ -120,12 +129,6 @@ def _finite_drawing_dimension(value, name):
         result = float(value)
     except (TypeError, ValueError, OverflowError) as error:
         raise ValueError(f'{name} 超出范围') from error
-    try:
-        maximum = float(os.getenv('PLT_MAX_DIMENSION_MM', '10000'))
-    except (TypeError, ValueError):
-        maximum = 10000.0
-    if not math.isfinite(maximum) or maximum < 100:
-        maximum = 10000.0
-    if not math.isfinite(result) or result < 0 or result > maximum:
+    if not math.isfinite(result) or result < 0 or result > max_roundtrip_drawing_dimension_mm():
         raise ValueError(f'{name} 超出范围')
     return result

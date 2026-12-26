@@ -59,8 +59,16 @@ def outline_mask(items, box):
             dx, dy = (b[0] - a[0]) * sx, (b[1] - a[1]) * sy
             steps = max(1, min(2 * GRID, ceil(2 * max(abs(dx), abs(dy)))))
             for i in range(steps + 1):
-                ix = max(0, min(GRID - 1, round(ax + dx * i / steps)))
-                iy = max(0, min(GRID - 1, round(ay + dy * i / steps)))
+                ix = round(ax + dx * i / steps)
+                iy = round(ay + dy * i / steps)
+                if ix < 0:
+                    ix = 0
+                elif ix >= GRID:
+                    ix = GRID - 1
+                if iy < 0:
+                    iy = 0
+                elif iy >= GRID:
+                    iy = GRID - 1
                 mask |= 1 << (iy * GRID + ix)
     return mask
 

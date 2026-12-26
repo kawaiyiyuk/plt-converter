@@ -207,8 +207,8 @@ class SubmissionIdentityTest(unittest.TestCase):
                     }), patch('app.routes.commit_conversion') as commit, \
                     patch('app.routes.release_conversion') as release, \
                     patch('app.routes.pdf_page_count', return_value=1):
-                original = b'original' if route.startswith('/api/v1/plt/') else pdf_with_line(40)
-                changed = b'changed' if route.startswith('/api/v1/plt/') else pdf_with_line(60)
+                original = b'IN;PU0,0;PD10,10;' if route.startswith('/api/v1/plt/') else pdf_with_line(40)
+                changed = b'IN;PU0,0;PD20,10;' if route.startswith('/api/v1/plt/') else pdf_with_line(60)
                 first = client.post(route, data={'file': (io.BytesIO(original), filename), 'paper_size': 'A4'})
                 self.assertEqual(first.status_code, 200, first.get_json())
                 job_id = first.get_json()['job_id']

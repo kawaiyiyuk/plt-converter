@@ -14,10 +14,80 @@ from app.services.pdf_metadata import (
     normalize_pdf_layout_metadata,
 )
 from app.services.pdf_to_plt import convert_pdf_to_plt, read_pdf_layout_metadata
-from app.services.plt_parser import parse_plt
+from app.services.plt_conversion_parser import parse_conversion_plt as parse_plt
 
 
 class PdfRendererTest(unittest.TestCase):
+    def test_exact_tiles_and_one_more_plotter_unit(self):
+        for x, y, columns, rows in [(24000, 22960, 3, 2), (24001, 22960, 4, 2),
+                                    (24000, 22961, 3, 3)]:
+            with self.subTest(x=x, y=y):
+                document = parse_plt(f'IN;PU0,0;PD{x},0,{x},{y},0,{y},0,0;PU;'.encode())
+                pdf, layout = render_pdf(document, {'paper_size': 'A4', 'margin_mm': 5})
+                self.assertEqual((layout['columns'], layout['rows']), (columns, rows))
+                with pymupdf.open('pdf', pdf) as output:
+                    self.assertEqual(output.page_count, columns * rows)
+                    self.assertAlmostEqual(output[0].rect.width * 25.4 / 72, 210, places=3)
+                    self.assertAlmostEqual(output[0].rect.height * 25.4 / 72, 297, places=3)
+
+    def test_exact_outer_edges_are_present_on_last_tile(self):
+        for x, y, paper, margin, count, axis in [(4000, 48000, 'A3', 10, 3, 0),
+                                                (96000, 4000, 'A4', 5, 12, 1)]:
+            document = parse_plt(f'IN;PU0,0;PD{x},0,{x},{y},0,{y},0,0;PU;'.encode())
+            pdf, _ = render_pdf(document, {'paper_size': paper, 'margin_mm': margin})
+            with pymupdf.open('pdf', pdf) as out:
+                self.assertEqual(out.page_count, count)
+                lengths = [abs(item[2][axis] - item[1][axis]) * 25.4 / 72
+                           for path in out[-1].get_drawings() if path['color'] == (0, 0, 0)
+                           for item in path['items'] if item[0] == 'l']
+                self.assertAlmostEqual(max(lengths), 100, places=3)
+        self.assertIsNone(clip_segment((1, -0.001), (90, -0.001), 0, 0, 100, 100))
+
+    def test_legacy_selected_indices_and_new_verified_grid(self):
+        from app.routes import parse_render_options
+        doc = parse_plt(b'IN;PU0,0;PD24000,0,24000,22960,0,22960,0,0;PU4000,2000;LBsample\x03;')
+        for grid, column_count in [({}, 4), ({'preview_rows': '2', 'preview_columns': '3'}, 3)]:
+            options = parse_render_options(dict(grid, margin_mm='5', enabled_pages=f'[{column_count}]'))
+            pdf, layout = render_pdf(doc, options)
+            self.assertEqual(layout['columns'], column_count)
+            with pymupdf.open('pdf', pdf) as out:
+                self.assertIn('sample', out[0].get_text())
+                self.assertIn('2-1 ', out[0].get_text())
+            options.update(single_page_output=True, disabled_pages=[column_count])
+            pdf, layout = render_pdf(doc, options)
+            self.assertEqual(layout['tiled_columns'], column_count)
+            self.assertEqual(layout['selected_tile_count'], 2 * column_count - 1)
+        with self.assertRaisesRegex(ValueError, '分页不一致'):
+            render_pdf(doc, {**options, 'preview_columns': 4})
+        with self.assertRaisesRegex(ValueError, '选中的页码'):
+            render_pdf(doc, {**options, 'single_page_output': False, 'enabled_pages': [0, 6]})
+        with self.assertRaises(ValueError):
+            parse_render_options({'preview_rows': '2'})
+
+    def test_print_long_strip_beyond_restore_grid_without_resizing(self):
+        for x, y in [(200000, 4000), (4000, 280000)]:
+            with self.subTest(x=x):
+                pdf, layout = render_pdf(parse_plt(f'IN;PU0,0;PD{x},{y};'.encode()))
+                self.assertTrue(layout['roundtrip_unavailable'])
+                self.assertIsNone(read_pdf_layout_metadata(pdf))
+                with pymupdf.open('pdf', pdf) as output:
+                    self.assertEqual(output.page_count, 27 if x == 200000 else 26)
+                    self.assertAlmostEqual(output[-1].rect.width * 25.4 / 72, 210, places=3)
+
+    def test_late_tile_batch_keeps_grid_positions_and_page_limit(self):
+        document = parse_plt(b'IN;PU0,0;PD76000,0,76000,99720,0,99720,0,0;')
+        pdf, layout = render_pdf(document, {'enabled_pages': [89, 80, 89]})
+        self.assertEqual(layout['page_count'], 2)
+        metadata = read_pdf_layout_metadata(pdf)
+        self.assertFalse(metadata['complete_layout'])
+        self.assertEqual(metadata['page_slots'], [None] * 80 + [0] + [None] * 8 + [1])
+        with pymupdf.open('pdf', pdf) as output:
+            self.assertEqual(output.page_count, 2)
+            self.assertIn('9-1 ', output[0].get_text())
+            self.assertIn('9-10 ', output[1].get_text())
+        with self.assertRaisesRegex(ValueError, '最多 80 页'):
+            render_pdf(document, {'enabled_pages': list(range(81))})
+
     def test_text_display_bounds_use_pdf_ink_without_changing_geometry(self):
         document = parse_plt(b'IN;PU123,456;LBsample\x03;')
         self.assertEqual(document['metrics']['width_mm'], 0)
@@ -62,6 +132,13 @@ class PdfRendererTest(unittest.TestCase):
         with pymupdf.open(stream=pdf, filetype='pdf') as rendered:
             self.assertEqual(rendered.page_count, 1)
 
+    def original_label_ink(self, page):
+        # 辅助标注现在位于底层。按原图字体定位文字，继续核对实际墨迹范围。
+        [label] = [span for span in page.get_texttrace() if span['font'] == 'STSong-Light']
+        kind, bounds = page.get_bboxlog()[label['seqno']]
+        self.assertEqual(kind, 'fill-text')
+        return bounds
+
     def test_text_only_single_page_zero_margin_has_visible_ink(self):
         source = b'IN;PU123,456;LBsample\x03;'
         pdf, layout = render_pdf(parse_plt(source), {
@@ -71,7 +148,7 @@ class PdfRendererTest(unittest.TestCase):
         with pymupdf.open(stream=pdf, filetype='pdf') as rendered:
             page = rendered[0]
             self.assertIn('sample', page.get_text())
-            ink = page.get_bboxlog()[0][1]
+            ink = self.original_label_ink(page)
             self.assertGreaterEqual(ink[0], -0.01)
             self.assertGreaterEqual(ink[1], -0.01)
             self.assertLessEqual(ink[2], page.rect.width + 0.01)
@@ -107,7 +184,7 @@ class PdfRendererTest(unittest.TestCase):
                 with pymupdf.open(stream=pdf, filetype='pdf') as rendered:
                     page = rendered[0]
                     self.assertIn(label, page.get_text())
-                    ink = next(box for kind, box in page.get_bboxlog() if kind == 'fill-text')
+                    ink = self.original_label_ink(page)
                     self.assertGreaterEqual(ink[0], -0.01)
                     self.assertGreaterEqual(ink[1], -0.01)
                     self.assertLessEqual(ink[2], page.rect.width + 0.01)

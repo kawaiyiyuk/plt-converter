@@ -4,7 +4,7 @@ import zlib
 
 import pymupdf
 
-from .pdf_metadata import encode_pdf_layout_metadata
+from .pdf_metadata import MAX_GRID_SIZE, encode_pdf_layout_metadata, max_roundtrip_drawing_dimension_mm
 from .plt_parser import PLT_LABEL_FONT_SIZE_PT
 
 
@@ -18,6 +18,14 @@ PAPER_SIZES_MM = {
     'A4': (210, 297),
     'LETTER': (216, 279),
 }
+
+
+def _label_position(shape, x, y):
+    rotation = shape.get('rotation', 0)
+    if not rotation:
+        return f'{x} {y} Td'
+    matrix = {90: '0 1 -1 0', 180: '-1 0 0 -1', 270: '0 -1 1 0'}[rotation]
+    return f'{matrix} {x} {y} Tm'
 
 
 def measure_display_bounds(document):
@@ -36,7 +44,7 @@ def measure_display_bounds(document):
     # markers preserve the label-to-ink mapping without guessing by position.
     probe_content = '\n'.join(
         'q 1 w 10 10 m 11 10 l S Q\n'
-        f'BT /F1 {PLT_LABEL_FONT_SIZE_PT:g} Tf 100 100 Td <{utf16be_hex(shape["text"])}> Tj ET'
+        f'BT /F1 {PLT_LABEL_FONT_SIZE_PT:g} Tf {_label_position(shape, 100, 100)} <{utf16be_hex(shape["text"])}> Tj ET'
         for shape in labels
     )
     probe = build_pdf_document([probe_content], 1000, 1000)
@@ -80,7 +88,7 @@ def render_pdf(document, options=None):
     metrics = document['metrics']
     shapes = document['shapes']
     margin_mm = max(0, float(options.get('margin_mm', 10)))
-    line_width_mm = max(0.03, float(options.get('line_width_mm', 0.265)))
+    line_width_pt = max(0.03, float(options.get('line_width_mm', 0.265))) * MM_TO_PT
     paper_size = str(options.get('paper_size', 'A4')).upper()
     orientation = str(options.get('orientation', 'portrait')).lower()
     single_page = bool(options.get('single_page_output', False))
@@ -116,38 +124,64 @@ def render_pdf(document, options=None):
     margin_pt = margin_mm * MM_TO_PT
     tile_width_pt = max(1, page_width_pt - margin_pt * 2)
     tile_height_pt = max(1, page_height_pt - margin_pt * 2)
-    columns = max(1, math.ceil(drawing_width_pt / tile_width_pt))
-    rows = max(1, math.ceil(drawing_height_pt / tile_height_pt))
+    # Match the preview at exact tile boundaries after mm/pt roundoff.
+    # One HPGL unit still exceeds this tolerance by several orders of magnitude.
+    columns = max(1, math.ceil(drawing_width_pt / tile_width_pt - 1e-10))
+    rows = max(1, math.ceil(drawing_height_pt / tile_height_pt - 1e-10))
+    if 'preview_columns' in options or 'preview_rows' in options:
+        if (options.get('preview_columns'), options.get('preview_rows')) != (columns, rows):
+            raise ValueError('预览与实际分页不一致，请重新排版后再试')
+    elif enabled_pages is not None or disabled_pages:
+        # Legacy clients number selected/deleted tiles using the old preview.
+        # Labels use server display points; unlabelled drawings use local mm.
+        if display['text_bounds_pt']:
+            columns = max(1, math.ceil(drawing_width_pt / tile_width_pt))
+            rows = max(1, math.ceil(drawing_height_pt / tile_height_pt))
+        else:
+            columns = max(1, math.ceil(metrics['width_mm'] / max(1, page_width_mm - 2 * margin_mm)))
+            rows = max(1, math.ceil(metrics['height_mm'] / max(1, page_height_mm - 2 * margin_mm)))
     tiled_page_count = columns * rows
 
-    def tile_clip_rect(source_index):
+    def tile_clip_rect(source_index, sheet_width_pt, sheet_height_pt):
         row, column = divmod(source_index, columns)
-        clip_x = margin_pt + column * tile_width_pt
+        cell_width_pt = tile_width_pt if drawing_width_pt else sheet_width_pt
+        cell_height_pt = tile_height_pt if drawing_height_pt else sheet_height_pt
+        clip_x = margin_pt + column * cell_width_pt
         clip_y = margin_pt + max(
-            drawing_height_pt - (row + 1) * tile_height_pt,
+            sheet_height_pt - (row + 1) * cell_height_pt,
             0,
         )
         clip_width = min(
-            tile_width_pt,
-            drawing_width_pt - column * tile_width_pt,
+            cell_width_pt,
+            sheet_width_pt - column * cell_width_pt,
         )
         clip_height = min(
-            tile_height_pt,
-            drawing_height_pt - row * tile_height_pt,
+            cell_height_pt,
+            sheet_height_pt - row * cell_height_pt,
         )
         if clip_width <= 0 or clip_height <= 0:
             return None
         return clip_x, clip_y, clip_width, clip_height
 
     if single_page:
-        single_page_width_pt = drawing_width_pt + margin_pt * 2
-        single_page_height_pt = drawing_height_pt + margin_pt * 2
+        # Center a zero or sub-pen-width axis in one pen width. PDF readers can treat a
+        # MediaBox with either dimension under one point as a 1 × 1 pt page.
+        minimum_content_pt = 1 - 2 * margin_pt
+        sheet_width_pt = max(drawing_width_pt, line_width_pt, minimum_content_pt)
+        sheet_height_pt = max(drawing_height_pt, line_width_pt, minimum_content_pt)
+        padding_x_pt = (sheet_width_pt - drawing_width_pt) / 2
+        padding_y_pt = (sheet_height_pt - drawing_height_pt) / 2
+        display_metrics['min_x'] -= padding_x_pt / unit_to_pt
+        display_metrics['max_y'] += padding_y_pt / unit_to_pt
+        single_page_width_pt = sheet_width_pt + margin_pt * 2
+        single_page_height_pt = sheet_height_pt + margin_pt * 2
         if options.get('enforce_single_page_limit') and max(
             single_page_width_pt, single_page_height_pt,
         ) > PDF_MAX_PAGE_POINTS + 1e-7:
             raise ValueError('单页 PDF 单边最多 5080mm（含页边距），请改选 A0–A4 分页输出')
         excluded_clip_rects = None
-        if disabled_pages is not None:
+        selected_tile_count = tiled_page_count
+        if disabled_pages:
             disabled = {int(value) for value in disabled_pages}
             if any(index < 0 or index >= tiled_page_count for index in disabled):
                 raise ValueError('disabled_pages 参数无效')
@@ -156,11 +190,12 @@ def render_pdf(document, options=None):
                 raise ValueError('至少保留一个输出页面')
             excluded_clip_rects = [
                 rect
-                for rect in (tile_clip_rect(index) for index in sorted(disabled))
+                for rect in (
+                    tile_clip_rect(index, sheet_width_pt, sheet_height_pt)
+                    for index in sorted(disabled)
+                )
                 if rect is not None
-            ]
-        else:
-            selected_tile_count = tiled_page_count
+            ] or None
         layout = {
             'type': 'single',
             'paper_size': None,
@@ -183,11 +218,11 @@ def render_pdf(document, options=None):
             {'row': 0, 'column': 0, 'source_index': 0},
             single_page_width_pt,
             single_page_height_pt,
-            drawing_width_pt,
-            drawing_height_pt,
-            drawing_width_pt,
-            drawing_height_pt,
-            line_width_mm * MM_TO_PT,
+            sheet_width_pt,
+            sheet_height_pt,
+            sheet_width_pt,
+            sheet_height_pt,
+            line_width_pt,
             show_page_number,
             1,
             1,
@@ -195,6 +230,7 @@ def render_pdf(document, options=None):
             page_label='1-1',
             paper_label='SINGLE',
             excluded_clip_rects=excluded_clip_rects,
+            show_tile_border=not (padding_x_pt or padding_y_pt),
         )
         embedded_layout = build_roundtrip_layout_metadata(
             rows=1,
@@ -212,22 +248,25 @@ def render_pdf(document, options=None):
             embedded_layout,
         ), layout
 
-    all_pages = [
-        {'row': row, 'column': column, 'source_index': row * columns + column}
-        for row in range(rows)
-        for column in range(columns)
-    ]
-    if enabled_pages is not None:
-        enabled = {int(value) for value in enabled_pages}
-        pages = [page for page in all_pages if page['source_index'] in enabled]
-        if not pages:
-            raise ValueError('至少保留一个输出页面')
+    # Keep source indices global when the client selects a batch on a large grid.
+    if enabled_pages is None:
+        selected = range(tiled_page_count)
+        # 总网格可能超出 len(range) 的整数范围，分配页面前直接校验总页数。
+        page_count = tiled_page_count
     else:
-        pages = all_pages
-
-    page_count = len(pages)
+        enabled = {int(value) for value in enabled_pages}
+        if 'preview_columns' in options and any(i < 0 or i >= tiled_page_count for i in enabled):
+            raise ValueError('选中的页码超出预览范围，请重新排版')
+        selected = sorted(i for i in enabled if 0 <= i < tiled_page_count)
+        if not selected:
+            raise ValueError('至少保留一个输出页面')
+        page_count = len(selected)
     if page_count > maximum_pages:
         raise ValueError(f'输出页数超过限制，最多 {maximum_pages} 页')
+    pages = [
+        {'row': index // columns, 'column': index % columns, 'source_index': index}
+        for index in selected
+    ]
     layout = {
         'type': 'tiled',
         'paper_size': paper_size,
@@ -243,26 +282,15 @@ def render_pdf(document, options=None):
         'page_count': page_count,
         'margin_mm': margin_mm,
     }
-    page_contents = []
-    for page_number, page in enumerate(pages, start=1):
-        page_contents.append(build_page_content(
-            shapes,
-            display_metrics,
-            page,
-            page_width_pt,
-            page_height_pt,
-            drawing_width_pt,
-            drawing_height_pt,
-            tile_width_pt,
-            tile_height_pt,
-            line_width_mm * MM_TO_PT,
-            show_page_number,
-            page_number,
-            page_count,
-            margin_pt=margin_pt,
-            page_label=f"{page['row'] + 1}-{page['column'] + 1}",
-            paper_label=paper_size,
-        ))
+    streams, has_labels = _tiled_streams(
+        shapes, display_metrics, display, pages, layout, line_width_pt, show_page_number,
+    )
+    if (max(rows, columns) > MAX_GRID_SIZE
+            or max(metrics['width_mm'], metrics['height_mm']) > max_roundtrip_drawing_dimension_mm()):
+        # 长卷可按原尺寸打印，但回转还受原图尺寸和网格上限约束。
+        layout['roundtrip_unavailable'] = True
+        return _assemble_pdf(streams, has_labels, page_width_pt, page_height_pt), layout
+
     output_index_by_source = {
         page['source_index']: output_index
         for output_index, page in enumerate(pages)
@@ -279,12 +307,63 @@ def render_pdf(document, options=None):
         complete_layout=page_count == tiled_page_count,
     )
     layout['embedded_layout'] = embedded_layout
-    return build_pdf_document(
-        page_contents,
-        page_width_pt,
-        page_height_pt,
-        embedded_layout,
-    ), layout
+    return _assemble_pdf(streams, has_labels, page_width_pt, page_height_pt, embedded_layout), layout
+
+
+def _tiled_streams(shapes, metrics, display, pages, layout, line_width_pt, show_page_number):
+    # The projection-only image uses the whole-sheet writer without this module.
+    from .pdf_direct_tiles import TileGrid
+
+    width, height = layout['tile_width_pt'], layout['tile_height_pt']
+    margin = layout['margin_mm'] * MM_TO_PT
+    grid = TileGrid(pages, width, height, margin)
+    for number, page in enumerate(pages, 1):
+        row, col = page['row'], page['column']
+        # Underlay the guides: a stroke or dot on a shared edge can be
+        # visible on just this one sheet and must not be painted over.
+        header = []
+        _append_marks(header, layout['page_width_pt'], layout['page_height_pt'],
+                      width, height, margin, number, len(pages), layout['paper_size'],
+                      f'{row + 1}-{col + 1}', show_page_number)
+        _begin_ink(header, width, height, margin, line_width_pt)
+        grid.tiles[row, col].ink.write('\n'.join(header) + '\n')
+
+    multipage = layout['columns'] > 1 or layout['rows'] > 1
+    scale = 72 / metrics['units_per_inch']
+    origin_x, origin_y = metrics['min_x'], metrics['max_y']
+    labels = iter(display['text_bounds_pt'])
+    for shape in shapes:
+        kind = shape['type']
+        if kind == 'text' and shape.get('text'):
+            box = next(labels)
+            if box is not None:
+                grid.add_label(shape, (box[0] - display['min_x_pt'], display['max_y_pt'] - box[3],
+                                       box[2] - display['min_x_pt'], display['max_y_pt'] - box[1]))
+            continue
+        if kind == 'path':
+            points = shape['points']
+        elif kind == 'circle':
+            points = shape.get('clip_points') if multipage else None
+            if not points:
+                points = approximate_circle(shape['center'], shape['radius'], shape.get('steps', 48))
+        else:
+            continue
+        grid.add_path(((p['x'] - origin_x) * scale, (origin_y - p['y']) * scale) for p in points)
+
+    streams = []
+    has_labels = False
+    for page in pages:
+        tile = grid.tiles[page['row'], page['column']]
+        suffix = []
+        for shape in tile.labels:
+            anchor = shape['point']
+            point = ((anchor['x'] - origin_x) * scale - tile.left,
+                     tile.bottom - (origin_y - anchor['y']) * scale)
+            _append_label(suffix, shape, point)
+        has_labels |= bool(suffix)
+        suffix.append('Q')
+        streams.append(tile.finish('\n'.join(suffix)))
+    return streams, has_labels
 
 
 def build_roundtrip_layout_metadata(
@@ -333,29 +412,14 @@ def build_page_content(
     excluded_clip_rects=None,
     show_guides=True,
     clip_geometry=True,
+    show_tile_border=True,
 ):
-    content = ['q']
-    if excluded_clip_rects is not None:
-        append_exclusion_clip(
-            content,
-            margin_pt,
-            drawing_width_pt,
-            drawing_height_pt,
-            excluded_clip_rects,
-        )
-    elif margin_pt > 0 and tile_width_pt > 0 and tile_height_pt > 0:
-        content.extend([
-            f'{fmt(margin_pt)} {fmt(margin_pt)} {fmt(tile_width_pt)} {fmt(tile_height_pt)} re',
-            'W',
-            'n',
-        ])
-    content.extend([
-        f'{fmt(line_width_pt)} w',
-        '1 J',
-        '1 j',
-        '0 0 0 RG',
-        '0 0 0 rg',
-    ])
+    content = []
+    # 整张与分页一样先画辅助标记，避免比例框和虚线边框覆盖原图裁线。
+    _append_marks(content, page_width_pt, page_height_pt, tile_width_pt, tile_height_pt,
+                  margin_pt, page_number, page_count, paper_label, page_label, show_page_number,
+                  excluded_clip_rects, show_guides, show_tile_border)
+    _begin_ink(content, tile_width_pt, tile_height_pt, margin_pt, line_width_pt, excluded_clip_rects)
 
     if excluded_clip_rects is not None:
         clip_min_x = margin_pt
@@ -403,7 +467,15 @@ def build_page_content(
         content.extend(path_content)
         content.append('S')
 
+    needs_tile_intersections = clip_geometry and (
+        bool(excluded_clip_rects)
+        or drawing_width_pt > tile_width_pt + 1e-6
+        or drawing_height_pt > tile_height_pt + 1e-6
+    )
     for shape in circles:
+        circle_points = shape.get('clip_points') if needs_tile_intersections else None
+        if not circle_points:
+            circle_points = approximate_circle(shape['center'], shape['radius'], shape.get('steps', 48))
         points = [
             transform_point(
                 point,
@@ -415,7 +487,7 @@ def build_page_content(
                 tile_height_pt,
                 margin_pt,
             )
-            for point in approximate_circle(shape['center'], shape['radius'], 48)
+            for point in circle_points
         ]
         circle_content = []
         append_clipped_paths(
@@ -433,41 +505,75 @@ def build_page_content(
 
     for shape in text_shapes:
         point = transform_point(shape['point'], metrics, page, drawing_width_pt, drawing_height_pt, tile_width_pt, tile_height_pt, margin_pt)
-        text = utf16be_hex(shape.get('text', ''))
-        if not text:
-            continue
-        content.extend([
-            '0 0 0 rg',
-            'BT',
-            f'/F1 {PLT_LABEL_FONT_SIZE_PT:g} Tf',
-            f'{fmt(point[0])} {fmt(point[1])} Td',
-            f'<{text}> Tj',
-            'ET',
-        ])
+        _append_label(content, shape, point)
 
     content.append('Q')
-    if show_guides and excluded_clip_rects is not None:
-        content.append('q')
+    return '\n'.join(content)
+
+
+def _begin_ink(content, tile_width_pt, tile_height_pt, margin_pt, line_width_pt,
+               excluded_clip_rects=None):
+    content.append('q')
+    if excluded_clip_rects is not None:
         append_exclusion_clip(
             content,
             margin_pt,
-            drawing_width_pt,
-            drawing_height_pt,
+            tile_width_pt,
+            tile_height_pt,
             excluded_clip_rects,
         )
-        append_page_guide(content, margin_pt, tile_width_pt, tile_height_pt)
+    elif margin_pt > 0 and tile_width_pt > 0 and tile_height_pt > 0:
+        content.extend([
+            f'{fmt(margin_pt)} {fmt(margin_pt)} {fmt(tile_width_pt)} {fmt(tile_height_pt)} re',
+            'W',
+            'n',
+        ])
+    content.extend([
+        f'{fmt(line_width_pt)} w',
+        '1 J',
+        '1 j',
+        '0 0 0 RG',
+        '0 0 0 rg',
+    ])
+
+
+def _append_label(content, shape, point):
+    text = utf16be_hex(shape.get('text', ''))
+    if not text:
+        return
+    content.extend([
+        '0 0 0 rg',
+        'BT',
+        f'/F1 {PLT_LABEL_FONT_SIZE_PT:g} Tf',
+        _label_position(shape, fmt(point[0]), fmt(point[1])),
+        f'<{text}> Tj',
+        'ET',
+    ])
+
+
+def _append_marks(content, page_width_pt, page_height_pt, tile_width_pt, tile_height_pt,
+                  margin_pt, page_number, page_count, paper_label, page_label, show_page_number,
+                  excluded_clip_rects=None, show_guides=True, show_tile_border=True):
+    if show_guides:
+        if excluded_clip_rects is not None:
+            content.append('q')
+            append_exclusion_clip(
+                content,
+                margin_pt,
+                tile_width_pt,
+                tile_height_pt,
+                excluded_clip_rects,
+            )
+        if show_tile_border:
+            append_page_guide(content, margin_pt, tile_width_pt, tile_height_pt)
         if page_number == 1:
             append_scale_marker(content, page_width_pt, page_height_pt, margin_pt)
-        content.append('Q')
-    elif show_guides:
-        append_page_guide(content, margin_pt, tile_width_pt, tile_height_pt)
-        if page_number == 1:
-            append_scale_marker(content, page_width_pt, page_height_pt, margin_pt)
+        if excluded_clip_rects is not None:
+            content.append('Q')
     if show_page_number:
         append_text(content, page_label, 18, page_height_pt - 78, 48, color=(0.16, 0.24, 0.27))
         footer = f'{paper_label} 100% | {page_label} | {page_number}/{page_count} | plt-guide-v1'
         append_text(content, footer, 28, 12, 8, color=(0.16, 0.24, 0.27))
-    return '\n'.join(content)
 
 
 def append_exclusion_clip(
@@ -511,8 +617,18 @@ def append_clipped_paths(content, points, min_x, min_y, max_x, max_y, *, clip_ge
 
 
 def clip_segment(start, end, min_x, min_y, max_x, max_y):
+    # Roundoff can place a whole edge just outside its final tile. Snap
+    # only outward drift smaller than a millionth of a PDF point.
     x1, y1 = start
     x2, y2 = end
+    if min_x - 1e-6 < x1 < min_x or max_x < x1 < max_x + 1e-6:
+        x1 = min(max(x1, min_x), max_x)
+    if min_x - 1e-6 < x2 < min_x or max_x < x2 < max_x + 1e-6:
+        x2 = min(max(x2, min_x), max_x)
+    if min_y - 1e-6 < y1 < min_y or max_y < y1 < max_y + 1e-6:
+        y1 = min(max(y1, min_y), max_y)
+    if min_y - 1e-6 < y2 < min_y or max_y < y2 < max_y + 1e-6:
+        y2 = min(max(y2, min_y), max_y)
     dx = x2 - x1
     dy = y2 - y1
     lower = 0.0
@@ -622,9 +738,15 @@ def append_text(content, text, x, y, font_size, color=(0, 0, 0)):
 
 
 def build_pdf_document(page_contents, page_width_pt, page_height_pt, layout_metadata=None):
+    streams = ((zlib.compress(content.encode('utf-8'), level=9),) for content in page_contents)
+    has_labels = any('/F1 ' in content for content in page_contents)
+    return _assemble_pdf(streams, has_labels, page_width_pt, page_height_pt, layout_metadata)
+
+
+def _assemble_pdf(streams, has_labels, page_width_pt, page_height_pt, layout_metadata=None):
     objects = [None]
     text_shape_font = None
-    if any('/F1 ' in content for content in page_contents):
+    if has_labels:
         # STSong-Light CID descriptor values from ReportLab pdfbase/_cidfontdata.py.
         descriptor = add_object(
             objects,
@@ -653,8 +775,8 @@ def build_pdf_document(page_contents, page_width_pt, page_height_pt, layout_meta
         font_resources += f' /F1 {text_shape_font} 0 R'
     pages_object = add_object(objects, '')
     page_objects = []
-    for content in page_contents:
-        content_object = add_object(objects, stream_object(content))
+    for compressed in streams:
+        content_object = add_object(objects, _stream_object(compressed))
         page_object = add_object(
             objects,
             f'<< /Type /Page /Parent {pages_object} 0 R '
@@ -680,12 +802,11 @@ def build_pdf_document(page_contents, page_width_pt, page_height_pt, layout_meta
     return build_pdf(objects, catalog, info)
 
 
-def stream_object(content):
-    compressed = zlib.compress(content.encode('utf-8'), level=9)
+def _stream_object(blocks):
     return (
-        f'<< /Length {len(compressed)} /Filter /FlateDecode >>\nstream\n'.encode('ascii')
-        + compressed
-        + b'\nendstream'
+        f'<< /Length {sum(map(len, blocks))} /Filter /FlateDecode >>\nstream\n'.encode('ascii'),
+        *blocks,
+        b'\nendstream',
     )
 
 
@@ -700,12 +821,14 @@ def build_pdf(objects, catalog, info=None):
     offset = len(chunks[0])
     for index in range(1, len(objects)):
         content = objects[index]
+        # Keep compressed stream payloads as references until the final join.
         if isinstance(content, str):
             content = content.encode('utf-8')
-        body = f'{index} 0 obj\n'.encode('ascii') + content + b'\nendobj\n'
+        parts = content if isinstance(content, tuple) else (content,)
+        body = (f'{index} 0 obj\n'.encode('ascii'), *parts, b'\nendobj\n')
         offsets.append(offset)
-        chunks.append(body)
-        offset += len(body)
+        chunks.extend(body)
+        offset += sum(map(len, body))
     xref_offset = offset
     xref = f'xref\n0 {len(objects)}\n0000000000 65535 f \n'
     xref += ''.join(f'{item:010d} 00000 n \n' for item in offsets[1:])
