@@ -291,26 +291,39 @@ def completed_result_available(record, *, raise_read_error=False):
             for page in pages
         )
         return thumbnails_available and editor_previews_available
-    result_path = record.get('result_path')
-    size = result_file_size(result_path, raise_read_error=raise_read_error)
-    expected_size = record.get('result_size_bytes')
-    return bool(size and (not expected_size or size == expected_size))
+    return bool(_matching_result_size(record, raise_read_error=raise_read_error))
 
 
 def verified_conversion_result_available(record):
+    return bool(record and record.get('status') == 'done' and verified_conversion_result_size(record))
+
+
+def _matching_result_size(record, *, raise_read_error=False):
+    size = result_file_size(record.get('result_path'), raise_read_error=raise_read_error)
+    expected_size = record.get('result_size_bytes')
+    return size if not expected_size or size == expected_size else 0
+
+
+def verified_conversion_result_size(record):
+    """Return zero for missing or damaged results, and raise for transient I/O."""
     try:
-        if not record or not completed_result_available(record, raise_read_error=True):
-            return False
+        size = _matching_result_size(record, raise_read_error=True)
+        if not size:
+            return 0
         expected_digest = (record.get('result') or {}).get('result_sha1')
-        if expected_digest is None:
-            return True
         with Path(record['result_path']).open('rb') as output:
-            actual_digest = hashlib.file_digest(
-                output, lambda: hashlib.sha1(usedforsecurity=False),
-            ).hexdigest()
-        return actual_digest == expected_digest
+            opened = os.fstat(output.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
+                return 0
+            if expected_digest is not None:
+                actual_digest = hashlib.file_digest(
+                    output, lambda: hashlib.sha1(usedforsecurity=False),
+                ).hexdigest()
+                if actual_digest != expected_digest:
+                    return 0
+        return size
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-        return False
+        return 0
     except OSError as error:
         raise ConversionResultReadError from error
 

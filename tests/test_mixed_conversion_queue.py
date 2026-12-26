@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -190,6 +191,96 @@ class MixedConversionQueueTest(unittest.TestCase):
                     self.assertEqual(payloads[0]['job_id'], record['job_id'])
                 self.assertEqual(queue.load_job(record['job_id'], self.redis)['status'], 'done')
         self.release.assert_not_called()
+
+    def test_finalization_rejects_same_size_damage_and_recovers_a_lost_completion_reply(self):
+        for previous_commit in (False, True):
+            with self.subTest(previous_commit=previous_commit):
+                record = self.confirm(self.submit(request_id=f'damaged:{previous_commit}'))
+                job_id = record['job_id']
+                previous = self.commit.call_count
+                if previous_commit:
+                    with patch.object(tasks, 'commit_conversion',
+                                      side_effect=billing.BillingRejected('lost reply', 503)) as lost:
+                        tasks.execute_job(job_id)
+                    lost.assert_called_once_with(1, record['billing_request_id'], job_id, completed=True)
+                else:
+                    with patch.object(tasks, 'finalize_ready_conversion_job', return_value=None):
+                        tasks.execute_job(job_id)
+                saved = queue.load_job(job_id, self.redis)
+                self.assertEqual(saved['status'], 'finalizing')
+                output = Path(saved['result_path'])
+                data = output.read_bytes()
+                output.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                self.assertEqual(output.stat().st_size, saved['result_size_bytes'])
+
+                self.assertEqual(tasks.reconcile_finalizing_jobs(self.redis), 0)
+                final = queue.load_job(job_id, self.redis)
+                self.assertEqual(final['status'], 'failed')
+                self.assertIn('不完整', final['error'])
+                self.assertTrue(final['billing_released'])
+                self.assertEqual(self.commit.call_count, previous)
+                self.release.assert_called_with(1, record['billing_request_id'], job_id,
+                                                rollback_completed=True)
+        self.assertEqual(self.release.call_count, 2)
+
+    def test_transient_result_read_error_keeps_saved_job_and_original_reservation(self):
+        for stage in ('stat', 'open', 'digest'):
+            with self.subTest(stage=stage):
+                record = self.confirm(self.submit(request_id=f'temporary:{stage}'))
+                job_id = record['job_id']
+                output = Path(record['input_path']).with_name('sample.pdf')
+                real_stat, real_open, real_digest = Path.stat, Path.open, hashlib.file_digest
+
+                def fail_verification(path_or_file, *args, **kwargs):
+                    path = Path(path_or_file.name) if stage == 'digest' else path_or_file
+                    mode = args[0] if args else kwargs.get('mode', 'r')
+                    if path == output and not (stage == 'open' and mode == 'wb'):
+                        raise OSError(errno.EIO, 'temporary result read failure')
+                    original = {'stat': real_stat, 'open': real_open, 'digest': real_digest}[stage]
+                    return original(path_or_file, *args, **kwargs)
+
+                subject, attr = (hashlib, 'file_digest') if stage == 'digest' else (Path, stage)
+                with patch.object(tasks, '_execute', wraps=tasks._execute) as render:
+                    with patch.object(subject, attr, autospec=True, side_effect=fail_verification):
+                        tasks.execute_job(job_id)
+                        saved = queue.load_job(job_id, self.redis)
+                        self.assertEqual(saved['status'], 'finalizing')
+                        self.assertGreater(saved['result_size_bytes'], 0)
+                        self.assertEqual(saved['retry_count'], 0)
+                        self.assertEqual(saved['rq_job_id'], record['rq_job_id'])
+                        self.assertTrue(self.redis.sismember('plt-converter:user-jobs:user:1', job_id))
+                        with patch('app.routes.owned_job', return_value=saved), create_app().test_client() as client:
+                            reply = client.get(f'/api/v1/plt/jobs/{job_id}')
+                            self.assertEqual(reply.status_code, 503)
+                        self.commit.assert_not_called()
+                        self.release.assert_not_called()
+                    self.assertEqual(tasks.reconcile_finalizing_jobs(self.redis), 1)
+                    render.assert_called_once()
+                self.commit.assert_called_once_with(1, record['billing_request_id'], job_id, completed=True)
+                self.commit.reset_mock()
+                self.release.assert_not_called()
+                final = queue.load_job(job_id, self.redis)
+                self.assertEqual(final['status'], 'done')
+                self.assertEqual(final['result_size_bytes'], output.stat().st_size)
+
+    def test_legacy_finalizing_result_without_digest_or_size_can_be_recovered(self):
+        record = self.confirm(self.submit(request_id='old-output'))
+        job_id = record['job_id']
+        output = Path(record['input_path']).with_name('old.pdf')
+        output.write_bytes(b'%PDF-1.4\n%%EOF')
+        queue.update_job(job_id, self.redis, status='finalizing', result_path=str(output), result_size_bytes=0)
+        with patch.object(Path, 'open', side_effect=OSError(errno.EIO, 'temporary open failure')):
+            with self.assertRaises(billing.BillingRejected) as raised:
+                tasks.finalize_ready_conversion_job(job_id, self.redis)
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(queue.load_job(job_id, self.redis)['status'], 'finalizing')
+        self.commit.assert_not_called()
+        self.release.assert_not_called()
+
+        final = tasks.finalize_ready_conversion_job(job_id, self.redis)
+        self.assertEqual(final['status'], 'done')
+        self.assertEqual(final['result_size_bytes'], output.stat().st_size)
+        self.commit.assert_called_once_with(1, 'old-output', job_id, completed=True)
 
     def test_work_horse_exit_during_retry_does_not_publish_half_written_attempt(self):
         record = self.confirm(self.submit())

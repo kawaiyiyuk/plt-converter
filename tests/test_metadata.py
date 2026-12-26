@@ -211,10 +211,10 @@ class PltMetadataTest(unittest.TestCase):
             inspect_plt(b'IN;PU0,0;PD1016,1016;', units_per_inch=10 ** 309)
 
     def test_non_finite_numbers_never_change_coordinate_pairing(self):
-        from app.services.plt_parser import parse_plt
+        from app.services.plt_conversion_parser import parse_conversion_plt
 
         for token in (b'NaN', b'Infinity', b'1e999'):
-            for parser in (inspect_plt, parse_plt):
+            for parser in (inspect_plt, parse_conversion_plt):
                 with self.subTest(token=token, parser=parser.__name__), self.assertRaisesRegex(ValueError, 'PD'):
                     parser(b'IN;PU0,0;PD' + token + b',1,1016,1016;')
 

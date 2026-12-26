@@ -17,6 +17,7 @@ from .job_queue import (
     _reservation_expired,
     expire_queued_conversion,
     ACTIVE_STATUSES,
+    ConversionResultReadError,
     MAX_CONVERSION_ATTEMPTS,
     QueueRejected,
     acquire_job_lock,
@@ -28,9 +29,9 @@ from .job_queue import (
     record_metric,
     redis_connection,
     release_user_job,
-    result_file_size,
     TERMINAL_STATUSES,
     update_job,
+    verified_conversion_result_size,
 )
 from .billing import BillingRejected, commit_conversion, release_conversion
 from .services.pdf_renderer import render_pdf
@@ -173,12 +174,13 @@ def finalize_ready_conversion_job(job_id, connection=None):
         record = load_job(job_id, connection)
         if not record or record.get('status') != 'finalizing':
             return record
-        size = result_file_size(record.get('result_path'))
-        expected_size = record.get('result_size_bytes')
-        missing_output = not size or (expected_size is not None and size != expected_size)
         try:
-            if missing_output:
-                raise ValueError('转换结果文件不存在')
+            size = verified_conversion_result_size(record)
+        except ConversionResultReadError as error:
+            raise BillingRejected('暂时无法读取成品，请稍后重试', 503) from error
+        try:
+            if not size:
+                raise ValueError('转换结果文件不存在或不完整')
             commit_successful_conversion_billing(record)
         except BillingRejected as error:
             if error.status_code >= 500:
@@ -197,7 +199,7 @@ def finalize_ready_conversion_job(job_id, connection=None):
         failed = update_job(
             job_id, connection, status='failed', progress=0,
             error=failure, finished_at=time.time(),
-            billing_release_completed=missing_output,
+            billing_release_completed=not size,
         )
         persist_terminal_conversion_billing_release(failed, connection)
         release_user_job(load_job(job_id, connection), connection)
@@ -371,7 +373,8 @@ def execute_job(job_id):
                     cause = cause.__cause__
             raise
         result_path = result.get('result_path')
-        result_size_bytes = result_file_size(result_path) if result_path else None
+        # 使用生成时已知的字节数，暂时读不到磁盘也能保存原成品等待核验。
+        result_size_bytes = result.pop('result_size_bytes', None)
         lock = acquire_job_lock(job_id, connection)
         try:
             latest = load_job(job_id, connection)
@@ -387,15 +390,14 @@ def execute_job(job_id):
                 release_user_job(load_job(job_id, connection), connection)
                 return None
             finished = time.time()
-            if _requires_conversion_billing(latest or record):
+            needs_finalization = bool(result_path) or _requires_conversion_billing(latest or record)
+            if needs_finalization:
                 update_job(
                     job_id, connection, status='finalizing', progress=95,
                     result=result, result_path=result_path, result_size_bytes=result_size_bytes,
                     duration_ms=round((finished - started) * 1000),
                 )
             else:
-                if result_path and not result_size_bytes:
-                    raise ValueError('转换结果文件为空或不存在')
                 update_job(
                     job_id, connection, status='done', progress=100,
                     result=result, result_path=result_path, result_size_bytes=result_size_bytes,
@@ -404,7 +406,7 @@ def execute_job(job_id):
                 )
         finally:
             lock.release()
-        if _requires_conversion_billing(latest or record):
+        if needs_finalization:
             finalized = finalize_ready_conversion_job(job_id, connection)
             if not finalized or finalized.get('status') != 'done':
                 return None
@@ -777,6 +779,7 @@ def _execute(record, connection):
         return {
             'result_path': str(output_path), 'filename': output_path.name,
             'layout': layout, 'mime_type': 'application/pdf', 'result_sha1': result_sha1,
+            'result_size_bytes': len(pdf),
         }
 
     if job_type == 'pdf_to_plt':
@@ -788,6 +791,7 @@ def _execute(record, connection):
         return {
             'result_path': str(output_path), 'filename': output_path.name,
             'layout': layout, 'mime_type': 'application/octet-stream', 'result_sha1': result_sha1,
+            'result_size_bytes': len(plt),
         }
 
     if job_type == 'pdf_to_pdf':
@@ -806,6 +810,7 @@ def _execute(record, connection):
             **conversion,
             'mime_type': 'application/pdf',
             'result_sha1': result_sha1,
+            'result_size_bytes': len(pdf),
         }
 
     if job_type == 'pattern_pdf_to_plt':
@@ -818,6 +823,7 @@ def _execute(record, connection):
             'filename': output_path.name,
             'mime_type': 'application/octet-stream',
             **result,
+            'result_size_bytes': len(plt),
         }
 
     if job_type == 'pdf_preview':
