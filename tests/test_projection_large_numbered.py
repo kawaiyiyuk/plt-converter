@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 import pymupdf as fitz
 from app.projection_page_filter import detect_page_filter
-from app._projection_pdf.pdf_shared_layout import _consecutive_pages
+from app.projection_pdf_runtime import shared_layout
 
 
 def numbered_fixture():
@@ -18,10 +18,10 @@ def numbered_fixture():
 class LargeNumberedProjectionTest(unittest.TestCase):
     def test_consecutive_requires_one_unambiguous_label_per_page(self):
         with numbered_fixture() as doc:
-            self.assertTrue(_consecutive_pages(doc,list(range(1,7))))
-            self.assertFalse(_consecutive_pages(doc,[1,2,4,5,6]))
+            self.assertTrue(shared_layout._consecutive_pages(doc,list(range(1,7))))
+            self.assertFalse(shared_layout._consecutive_pages(doc,[1,2,4,5,6]))
             doc[3].insert_text((70,245),'99 / 6')
-            self.assertFalse(_consecutive_pages(doc,list(range(1,7))))
+            self.assertFalse(shared_layout._consecutive_pages(doc,list(range(1,7))))
 
     def test_cover_needs_unambiguous_nonpattern_evidence_and_full_numbered_body(self):
         with numbered_fixture() as doc:
