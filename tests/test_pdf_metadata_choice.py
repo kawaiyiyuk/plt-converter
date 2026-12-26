@@ -123,9 +123,19 @@ class PdfMetadataChoiceTest(unittest.TestCase):
         self.assertEqual(current_result['layout_source'], 'single_page')
         with pymupdf.open(stream=original, filetype='pdf') as original_document, \
                 pymupdf.open(stream=current, filetype='pdf') as current_document:
-            original_lines = original_document[0].get_drawings()[0]['items']
-            current_lines = current_document[0].get_drawings()[0]['items']
-            self.assertGreater(len(current_lines), len(original_lines))
+            # Print guides are an underlay. Check the source ink independently
+            # of the order in which the page border and calibration box appear.
+            def black_lines(page):
+                return [(a, b) for drawing in page.get_drawings() if drawing['color'] == (0, 0, 0)
+                        for kind, a, b in drawing['items'] if kind == 'l' and a != b]
+
+            original_lines = black_lines(original_document[0])
+            current_lines = black_lines(current_document[0])
+            self.assertEqual(len(original_lines), 1)
+            self.assertEqual(len(current_lines), 2)
+            for a, b in original_lines + current_lines:
+                self.assertAlmostEqual(abs(a - b), 200, delta=.1)
+            self.assertAlmostEqual(abs(current_lines[0][0].y - current_lines[1][0].y), 90, delta=.1)
 
     def test_routes_reject_missing_choice_before_billing(self):
         source = sample_pdf()

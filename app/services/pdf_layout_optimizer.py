@@ -30,7 +30,7 @@ DEDUP_TOLERANCE_PT = 0.8
 MATCH_TOLERANCE_PT = 2.0
 MAX_GRID_SIZE = 24
 DEFAULT_MAX_BLANK_CELLS = 8
-PDF_LAYOUT_ALGORITHM_VERSION = '5-workbench-frame-evidence'
+PDF_LAYOUT_ALGORITHM_VERSION = '12-verified-visibility'
 DEFAULT_MAX_CROP_MM = 15.0
 DEFAULT_CROP_STEP_MM = 0.1
 
@@ -59,7 +59,16 @@ def normalize_pdf_page_indexes(page_indexes, page_count):
     return sorted(page_indexes)
 
 
-def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common_frame=None):
+def optimize_conversion_layout(source, **options):
+    """Match physical rotation in the workbench without changing projection imports."""
+    from .pdf_pagewise_layout import physical_page_coordinates
+    return optimize_pdf_layout(
+        physical_page_coordinates(source), exact_clips=True, independent_tool=True, **options,
+    )
+
+
+def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common_frame=None,
+                        simple_mode=False, shared_layout=False, exact_clips=False, independent_tool=False):
     """Analyze a vector PDF and return the strongest page-layout suggestion."""
     fitz = load_fitz()
     document = open_pdf_document(source, fitz)
@@ -69,7 +78,7 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common
         if document.page_count > 200:
             raise ValueError('PDF 页数过多，最多支持 200 页')
         selected_indexes = normalize_pdf_page_indexes(page_indexes, document.page_count)
-        validate_pdf_complexity(document)
+        validate_pdf_complexity(document, fitz=fitz, independent_tool=independent_tool)
         embedded_layout = read_pdf_layout_metadata_from_document(document)
         from .pdf_to_plt import validate_metadata_mode
         metadata_mode = validate_metadata_mode(metadata_mode, embedded_layout)
@@ -78,7 +87,33 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common
         if embedded_layout and embedded_layout.get('complete_layout'):
             return _embedded_layout_suggestion(embedded_layout, selected_indexes)
 
+        if shared_layout and not embedded_layout:
+            from .pdf_shared_layout import verified_stitch_suggestion
+            verified = verified_stitch_suggestion(document, selected_indexes, fitz, exact_clips=exact_clips)
+            if verified is not None:
+                return _verified_conversion_pitch(document, verified, fitz) if exact_clips else verified
+        # 共享分析最后已核对过同一组页的编号模板，未命中时直接继续通用分析。
+        elif simple_mode and not embedded_layout:
+            from .pdf_simple_layout import simple_numbered_suggestion
+            simple_suggestion = simple_numbered_suggestion(document, selected_indexes, fitz, exact_clips=exact_clips)
+            if simple_suggestion is not None:
+                return _verified_conversion_pitch(document, simple_suggestion, fitz) if exact_clips else simple_suggestion
+
         selection_options = {} if page_indexes is None else {'page_indexes': selected_indexes}
+        if exact_clips:
+            selection_options["exact_clips"] = True
+        frame_crops = _extract_crop_candidates(document, fitz, selected_indexes)
+        if simple_mode:
+            # Search every possible boundary band before flattening curves. The
+            # rectangle hull contains the complete Bezier, so this removes no
+            # crossing that the ordinary search could use.
+            max_crop = _positive_float_env('PDF_LAYOUT_OPTIMIZER_MAX_CROP_MM', DEFAULT_MAX_CROP_MM)
+            values = [dict.fromkeys(EDGE_NAMES, max_crop), *frame_crops]
+            if common_frame:
+                values.append(common_frame)
+            selection_options['boundary_margins'] = {
+                side: max(float(margins[side]) for margins in values) for side in EDGE_NAMES
+            }
         page_sizes, segments_by_page = _extract_vector_segments(
             document,
             fitz,
@@ -86,7 +121,14 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common
             ignore_crop_guides=metadata_mode != 'current',
             **selection_options,
         )
-        frame_crops = _extract_crop_candidates(document, fitz, selected_indexes)
+        if simple_mode and not any(segments_by_page):
+            # Preserve the distinction between an interior-only vector and an
+            # actually empty page for the existing low-evidence response.
+            selection_options.pop('boundary_margins', None)
+            page_sizes, segments_by_page = _extract_vector_segments(
+                document, fitz, ignore_internal_guides=bool(embedded_layout),
+                ignore_crop_guides=metadata_mode != 'current', **selection_options,
+            )
     finally:
         document.close()
 
@@ -131,7 +173,20 @@ def optimize_pdf_layout(source, metadata_mode=None, page_indexes=None, *, common
             if best.get('layout_ambiguous')
             else '可匹配的跨页矢量接缝不足，建议保留当前排版并手动调整'
         )
+    elif exact_clips:
+        with open_pdf_document(source, fitz) as document:
+            return _verified_conversion_pitch(document, best, fitz)
     return best
+
+
+def _verified_conversion_pitch(document, suggestion, fitz):
+    from .pdf_shared_layout import seams_prove_tile_pitch
+
+    if (suggestion['confidence'] != 'low'
+            and not suggestion.get('fit_cropped_cells')  # Verified registration map.
+            and not seams_prove_tile_pitch(document, suggestion, fitz)):
+        return _insufficient_suggestion('无法确认相邻页面的裁切位置和重叠量，建议保留原页')
+    return suggestion
 
 
 def without_frame_sides(pages, width, height, margins):
@@ -689,26 +744,88 @@ def _dedupe(values):
     return result
 
 
-def _extract_vector_segments(document, fitz, ignore_internal_guides=False, ignore_crop_guides=True, page_indexes=None):
+def seam_drawings(page, drawings, fitz, exact_clips):
+    """Use the same visible regions for measuring seams and emitting paths."""
+    if not exact_clips:
+        for drawing, crop in iter_native_clipped_drawings(page, drawings, fitz, page.rect):
+            yield drawing, crop, None
+        return
+    # The projection image intentionally has no standalone raster tracer.
+    from .pdf_mixed_visibility import exact_native_regions
+    from .pdf_to_plt import physical_rotation_matrix
+    from .pdf_dash_geometry import has_dash, dash_sources, dash_paths
+    dashed = None
+    rotation = physical_rotation_matrix(page, fitz)
+    for drawing, crop, contour in exact_native_regions(page, drawings, fitz, page.rect, rotation, advisory=True):
+        stroke = drawing.get('color')
+        if stroke is not None and (drawing.get('stroke_opacity', 1) <= 0 or min(stroke) >= 1):
+            continue
+        if stroke is None and drawing.get('fill_opacity', 1) <= 0:
+            continue
+        if has_dash(drawing):
+            try:
+                if dashed is None:
+                    dashed = dash_sources(page, drawings, fitz)
+                # A gap at the edge cannot prove that two pages touch.
+                for path in dash_paths(drawing, dashed, fitz):
+                    yield {**drawing, 'items': [('l', tuple(a), tuple(b))
+                                                for a, b in itertools.pairwise(path)]}, crop, contour
+            except ValueError:
+                # Inconclusive dash evidence cannot justify guessing a grid.
+                continue
+        else:
+            yield drawing, crop, contour
+
+
+def seam_points(item, fitz, exact_clips):
+    if exact_clips and item[0] == 'c':
+        from .pdf_to_plt import adaptive_curve_points
+        return adaptive_curve_points(item, fitz)
+    return drawing_item_points(item, fitz)
+
+
+def visible_seam_paths(points, rect, fitz, crop, contour):
+    paths = clip_page_polyline(points, rect.width, rect.height, fitz, crop)
+    if contour is not None:
+        from .pdf_mixed_visibility import clip_to_contour
+        return clip_to_contour(paths, contour, fitz)
+    return paths
+
+
+def _extract_vector_segments(document, fitz, ignore_internal_guides=False, ignore_crop_guides=True,
+                             page_indexes=None, boundary_margins=None, exact_clips=False):
+    if boundary_margins is not None:
+        from .pdf_simple_layout import _bounds
     sizes = []
     pages = []
     for page_index in normalize_pdf_page_indexes(page_indexes, document.page_count):
         page = document.load_page(page_index)
-        sizes.append((float(page.rect.width), float(page.rect.height)))
+        # 当前页在取线期间只读，避免每个图元都穿过 MuPDF 绑定读取相同的尺寸和方向。
+        page_rect = page.rect
+        page_size = (float(page_rect.width), float(page_rect.height))
+        filter_boundary = boundary_margins is not None and not getattr(page, 'rotation', 0)
+        sizes.append(page_size)
         rotation_matrix = getattr(page, 'rotation_matrix', None)
         segments = {}
         seen_items = set()
         read_drawings = getattr(page, 'get_cdrawings', page.get_drawings)
         drawings = native_clip_drawings(page, read_drawings)
-        for drawing, visible_crop in iter_native_clipped_drawings(page, drawings, fitz, page.rect):
+        for drawing, visible_crop, contour in seam_drawings(page, drawings, fitz, exact_clips):
             if ignore_internal_guides and is_internal_guide_drawing(drawing):
                 continue
             color = drawing.get('color')
             if color is None:
                 continue
-            clip_key = tuple(visible_crop)
+            if (filter_boundary
+                    and not _bounds_cross_boundary_band(drawing.get('rect'), page_rect, boundary_margins)):
+                continue
+            clip_key = (tuple(visible_crop), contour)
             red_guide = ignore_crop_guides and _is_red_stroke(color)
             for item in drawing.get('items', []):
+                if filter_boundary:
+                    bounds = _bounds(item)
+                    if bounds is not None and not _bounds_cross_boundary_band(bounds, page_rect, boundary_margins):
+                        continue
                 # Repeated geometry in the same clip contributes exactly the same
                 # intersections. Keep guide eligibility in the key.
                 key = (item, clip_key, red_guide)
@@ -717,7 +834,7 @@ def _extract_vector_segments(document, fitz, ignore_internal_guides=False, ignor
                 if len(seen_items) >= 16384:
                     seen_items.clear()
                 seen_items.add(key)
-                points = drawing_item_points(item, fitz)
+                points = seam_points(item, fitz, exact_clips)
                 if rotation_matrix is not None:
                     points = [point * rotation_matrix for point in points]
                 for start, end in itertools.pairwise(points):
@@ -725,16 +842,26 @@ def _extract_vector_segments(document, fitz, ignore_internal_guides=False, ignor
                     # clipping a diagonal to a tiny span must not turn it into a guide.
                     if red_guide and _is_red_crop_guide_segment(
                         (start.x, start.y), (end.x, end.y), color,
-                        float(page.rect.width), float(page.rect.height),
+                        *page_size,
                     ):
                         continue
-                    for visible_points in clip_page_polyline(
-                        [start, end], page.rect.width, page.rect.height, fitz, visible_crop,
-                    ):
+                    for visible_points in visible_seam_paths([start, end], page_rect, fitz, visible_crop, contour):
                         for first, second in itertools.pairwise(visible_points):
                             segments[((first.x, first.y), (second.x, second.y))] = None
         pages.append(list(segments))
     return sizes, pages
+
+
+def _bounds_cross_boundary_band(bounds, rect, margins):
+    if bounds is None:
+        return True
+    x0, y0, x1, y1 = bounds
+    band = BOUNDARY_FILTER_MARGIN_PT
+    left = margins['left'] * MM_TO_PT + band
+    right = rect.width - margins['right'] * MM_TO_PT - band
+    top = margins['top'] * MM_TO_PT + band
+    bottom = rect.height - margins['bottom'] * MM_TO_PT - band
+    return x0 <= left or x1 >= right or y0 <= top or y1 >= bottom
 
 
 def _extract_crop_candidates(document, fitz, page_indexes):

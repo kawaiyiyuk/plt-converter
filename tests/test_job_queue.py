@@ -1,4 +1,5 @@
 import io
+import signal
 import os
 import tempfile
 import time
@@ -31,6 +32,13 @@ from app.tasks import (
     mark_job_failed,
     mark_job_stopped,
 )
+
+
+def valid_upload_pdf():
+    import pymupdf
+    with pymupdf.open() as doc:
+        doc.new_page().draw_line((1, 1), (15, 12))
+        return doc.tobytes()
 
 
 class MemoryLock:
@@ -121,18 +129,33 @@ class JobQueueTest(unittest.TestCase):
         self.assertTrue(confirmed['billing_confirmed'])
         self.assertEqual(repeated['status'], 'done')
 
-    def test_output_version_invalidates_completed_deduplication(self):
-        first = self.submit()
-        from app.job_queue import update_job
-        result_path = Path(first['input_path']).parent / 'sample.pdf'
-        result_path.write_bytes(b'%PDF-1.4')
-        update_job(first['job_id'], self.redis, status='done', result_path=str(result_path))
+    def test_new_conversion_versions_invalidate_previous_results(self):
+        from app.job_queue import conversion_queue, update_job
+        rq_queue = conversion_queue(self.redis)
+        pdf = valid_upload_pdf()
+        plt = b'IN;PU0,0;PD1016,1016;'
+        for job_type, source, filename, result, old_version, new_version in (
+            ('plt_to_pdf', plt, 'sample.plt', pdf, '13-plt-encoded-wedges', '14-plt-polygon-closures'),
+            ('pdf_to_pdf', pdf, 'sample.pdf', pdf, '14-native-layer-print', '15-pagewise-print-guides'),
+            ('pdf_to_plt', pdf, 'sample.pdf', plt, '13-physical-pen-replay', '14-raster-layer-evidence'),
+        ):
+            with self.subTest(job_type=job_type):
+                args = (job_type, source, filename, {'paper_size': 'A4'}, f'user-{job_type}', self.redis)
+                with patch.dict(JOB_OUTPUT_VERSIONS, {job_type: old_version}):
+                    first = submit_job(*args)
+                    extension = 'plt' if job_type == 'pdf_to_plt' else 'pdf'
+                    result_path = Path(first['input_path']).with_name(f'result.{extension}')
+                    result_path.write_bytes(result)
+                    rq_queue.remove(first['rq_job_id'])
+                    update_job(first['job_id'], self.redis, status='done', result_path=str(result_path))
+                    self.assertEqual(submit_job(*args)['job_id'], first['job_id'])
 
-        with patch.dict(JOB_OUTPUT_VERSIONS, {'plt_to_pdf': 'next-version'}):
-            replacement = self.submit()
+                replacement = submit_job(*args)
 
-        self.assertNotEqual(replacement['job_id'], first['job_id'])
-        self.assertEqual(replacement['output_version'], 'next-version')
+                self.assertNotEqual(replacement['job_id'], first['job_id'])
+                self.assertEqual(replacement['output_version'], new_version)
+                self.assertFalse(replacement['deduplicated'])
+                self.assertEqual(submit_job(*args)['job_id'], replacement['job_id'])
 
     def test_transparent_pdf_preview_does_not_reuse_opaque_completed_job(self):
         from app.job_queue import update_job
@@ -150,7 +173,7 @@ class JobQueueTest(unittest.TestCase):
                                  'user-a', connection=self.redis)
         self.assertNotEqual(replacement['job_id'], first['job_id'])
         self.assertFalse(replacement['deduplicated'])
-        self.assertEqual(replacement['output_version'], '6-workbench-preflight')
+        self.assertEqual(replacement['output_version'], '12-instruction-review')
 
     def test_pdf_to_plt_metric_pen_width_version_invalidates_old_completed_result(self):
         options = {'units_per_inch': 1016, 'line_width_mm': 1.0}
@@ -177,9 +200,119 @@ class JobQueueTest(unittest.TestCase):
             connection=self.redis,
         )
 
-        self.assertEqual(JOB_OUTPUT_VERSIONS['pdf_to_plt'], '4-metric-pen-width')
+        self.assertEqual(JOB_OUTPUT_VERSIONS['pdf_to_plt'], '14-raster-layer-evidence')
         self.assertNotEqual(replacement['job_id'], first['job_id'])
-        self.assertEqual(replacement['output_version'], '4-metric-pen-width')
+        self.assertEqual(replacement['output_version'], '14-raster-layer-evidence')
+
+    @unittest.skipUnless(hasattr(signal, 'SIGALRM'), 'RQ 的 Unix 超时信号')
+    def test_pdf_native_callback_cannot_hide_real_worker_alarm(self):
+        import pymupdf
+        from rq.timeouts import JobTimeoutException, UnixSignalDeathPenalty
+
+        mupdf = pymupdf.mupdf
+
+        class InterruptingDevice(mupdf.FzDevice2):
+            def __init__(self):
+                super().__init__()
+                self.use_virtual_fill_path()
+
+            def fill_path(self, *args):
+                signal.raise_signal(signal.SIGALRM)
+
+        def draw(*args):
+            with pymupdf.open() as source:
+                page = source.new_page()
+                page.draw_rect((1, 1, 10, 10), fill=(1, 0, 0))
+                device = InterruptingDevice()
+                try:
+                    mupdf.fz_run_page(mupdf.FzPage(page.this), device, mupdf.FzMatrix(), mupdf.FzCookie())
+                finally:
+                    mupdf.fz_close_device(device)
+
+        with patch('app.tasks.redis_connection', return_value=self.redis):
+            task = submit_job('pdf_to_plt', valid_upload_pdf(), 'sample.pdf', {}, 'native-alarm', self.redis)
+            with patch('app.tasks._execute', side_effect=draw):
+                for attempt in range(2):
+                    with UnixSignalDeathPenalty(90, JobTimeoutException):
+                        handler = signal.getsignal(signal.SIGALRM)
+                        if attempt == 0:
+                            execute_job(task['job_id'])
+                            self.assertEqual(load_job(task['job_id'], self.redis)['status'], 'queued')
+                        else:
+                            with self.assertRaises(JobTimeoutException):
+                                execute_job(task['job_id'])
+                        self.assertIs(signal.getsignal(signal.SIGALRM), handler)
+            item = load_job(task['job_id'], self.redis)
+            self.assertEqual(item['retry_count'], 1)
+            self.assertIn('按裁片分批转换', item['error'])
+            self.assertNotIn('Traceback', item['error'])
+
+            # 同样的消息不能替代真实信号。
+            other = submit_job('pdf_to_plt', valid_upload_pdf(), 'sample.pdf', {}, 'no-alarm', self.redis)
+            with UnixSignalDeathPenalty(90, JobTimeoutException), patch(
+                'app.tasks._execute', side_effect=ValueError('Director error: JobTimeoutException')
+            ), self.assertRaises(ValueError):
+                execute_job(other['job_id'])
+            self.assertEqual(load_job(other['job_id'], self.redis)['retry_count'], 0)
+
+    def test_pdf_embedded_svg_cannot_hide_worker_timeout(self):
+        import pymupdf
+        from rq.timeouts import JobTimeoutException
+
+        def broken_svg(*args):
+            try:
+                raise JobTimeoutException('90 seconds')
+            except JobTimeoutException as timeout:
+                raise pymupdf.FileDataError('cannot open broken document') from timeout
+
+        with patch('app.tasks.redis_connection', return_value=self.redis):
+            record = submit_job('pdf_to_plt', valid_upload_pdf(), 'sample.pdf', {}, 'slow', self.redis)
+            with patch('app.tasks._execute', side_effect=broken_svg):
+                execute_job(record['job_id'])
+                self.assertEqual(load_job(record['job_id'], self.redis)['status'], 'queued')
+                with self.assertRaises(JobTimeoutException):
+                    execute_job(record['job_id'])
+            failed = load_job(record['job_id'], self.redis)
+            self.assertEqual(failed['retry_count'], 1)
+            self.assertIn('按裁片分批转换', failed['error'])
+
+            # 相同错误文字、没有超时原因的损坏文件不重试。
+            broken = submit_job('pdf_to_plt', valid_upload_pdf(), 'sample.pdf', {}, 'bad', self.redis)
+            with patch('app.tasks._execute', side_effect=pymupdf.FileDataError('cannot open broken document')):
+                with self.assertRaises(pymupdf.FileDataError):
+                    execute_job(broken['job_id'])
+            self.assertEqual(load_job(broken['job_id'], self.redis)['retry_count'], 0)
+
+    def test_pdf_timeout_final_message_after_single_retry(self):
+        from rq.job import Job
+        from rq.timeouts import JobTimeoutException
+
+        with patch.dict(os.environ, {'PLT_JOB_TIMEOUT_SECONDS': '90'}), \
+                patch('app.tasks.redis_connection', return_value=self.redis):
+            for callback in (False, True):
+                source = valid_upload_pdf()
+                record = submit_job('pdf_to_plt', source, 'sample.pdf', {}, f'user-{callback}', self.redis)
+                for attempt in range(2):
+                    current = load_job(record['job_id'], self.redis)
+                    self.assertEqual(current['retry_count'], attempt)
+                    self.assertEqual(current['status'], 'queued')
+                    job = Job.fetch(current['rq_job_id'], self.redis)
+                    self.assertEqual(job.timeout, 90)
+                    timeout = JobTimeoutException('Task exceeded maximum timeout value (90 seconds)')
+                    if callback:
+                        mark_job_failed(job, self.redis, type(timeout), timeout, None)
+                    else:
+                        with patch('app.tasks._execute', side_effect=timeout):
+                            if attempt == 0:
+                                execute_job(current['job_id'])
+                            else:
+                                with self.assertRaises(JobTimeoutException):
+                                    execute_job(current['job_id'])
+                terminal = load_job(record['job_id'], self.redis)
+                self.assertEqual(terminal['status'], 'failed')
+                self.assertIn('超时', terminal['error'])
+                self.assertIn('按裁片分批转换', terminal['error'])
+                self.assertEqual(terminal['retry_count'], 1)
 
     def test_transient_failure_retries_once(self):
         record = self.submit()
@@ -196,7 +329,8 @@ class JobQueueTest(unittest.TestCase):
         self.assertEqual(retried['rq_job_id'], f"{record['job_id']}:1")
         self.assertTrue(self.redis.sismember('plt-converter:user-jobs:user-a', record['job_id']))
 
-        mark_job_failed(FailedJob(), self.redis, TimeoutError, TimeoutError('temporary'), None)
+        retry = SimpleNamespace(id=retried['rq_job_id'], args=(record['job_id'],))
+        mark_job_failed(retry, self.redis, TimeoutError, TimeoutError('temporary'), None)
         failed = load_job(record['job_id'], self.redis)
         self.assertEqual(failed['status'], 'failed')
         self.assertFalse(self.redis.sismember('plt-converter:user-jobs:user-a', record['job_id']))
@@ -1165,7 +1299,7 @@ class JobQueueTest(unittest.TestCase):
             pdf_response = client.post(
                 '/api/v1/pdf/preview',
                 headers={'X-Client-Key': 'chinese-name-pdf'},
-                data={'file': (io.BytesIO(b'%PDF'), '纸样.pdf')},
+                data={'file': (io.BytesIO(valid_upload_pdf()), '纸样.pdf')},
             )
 
         self.assertEqual(plt_response.status_code, 200)
@@ -1182,16 +1316,13 @@ class JobQueueTest(unittest.TestCase):
                     'request_id': 'pdf-original-name-request',
                 }), \
                 patch('app.routes.commit_conversion', return_value={'success': True}):
-            # This filename test deliberately sends fake PDF bytes.
-            # Metadata detection is covered with a real PDF separately.
-            with patch('app.routes.read_pdf_layout_metadata', return_value=None):
-                response = app.test_client().post(
-                    '/api/v1/pdf/jobs',
-                    data={
-                        'original_filename': '春季 纸样.v1.pdf',
-                        'file': (io.BytesIO(b'%PDF'), 'tmp_upload.pdf'),
-                    },
-                )
+            response = app.test_client().post(
+                '/api/v1/pdf/jobs',
+                data={
+                    'original_filename': '春季 纸样.v1.pdf',
+                    'file': (io.BytesIO(valid_upload_pdf()), 'tmp_upload.pdf'),
+                },
+            )
 
         self.assertEqual(response.status_code, 200)
         record = load_job(response.get_json()['job_id'], self.redis)

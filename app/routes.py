@@ -17,20 +17,26 @@ from .billing import (
     identify_user,
     release_conversion,
 )
-from .tasks import finalize_ready_conversion_job, settle_release_with_conflict_guard
+from .tasks import finalize_ready_conversion_job, settle_release_with_conflict_guard, validate_plt_dimensions
 from .services.plt_metadata import inspect_plt
-from .services.plt_parser import parse_plt
+from .services.plt_conversion_parser import parse_conversion_plt, strip_conversion_header
 from .services.pdf_renderer import measure_display_bounds
 from .services.pdf_to_pdf import SINGLE_PAGE_PAPER_SIZE, SUPPORTED_PAPER_SIZES, pdf_page_count
 from .services.pdf_to_plt import (
     DEFAULT_PDF_TO_PLT_LINE_WIDTH_MM, parse_pdf_boolean, parse_preserve_outer_edges,
     read_pdf_layout_metadata, validate_metadata_mode, load_fitz, transparent_preview,
+    parse_page_crop_margins,
 )
 from .job_queue import (
     JOB_OUTPUT_VERSIONS,
+    ConversionResultReadError,
     QueueRejected,
     SubmissionConflict,
+    SubmissionLockBusy,
+    SubmissionReservationRejected,
+    SubmissionStateUncertain,
     cancel_job,
+    claim_unsubmitted_reservation,
     confirm_job_billing,
     enforce_rate_limit,
     enqueue_pdf_layout_suggestion,
@@ -38,9 +44,12 @@ from .job_queue import (
     queue_position,
     read_source_upload,
     redis_connection,
+    result_file_size,
     store_source_upload,
+    submission_fingerprint,
     submit_job,
     update_job,
+    verified_conversion_result_available,
 )
 from redis.exceptions import RedisError
 
@@ -48,6 +57,9 @@ from redis.exceptions import RedisError
 plt_bp = Blueprint('plt', __name__, url_prefix='/api/v1/plt')
 pdf_bp = Blueprint('pdf', __name__, url_prefix='/api/v1/pdf')
 ALLOWED_EXTENSIONS = {'plt', 'hpgl', 'txt'}
+# WeChat may use the temporary path's basename in the multipart header.
+# A transport suffix alone is never evidence of a drawing.
+TEMP_UPLOAD_EXTENSIONS = {'', 'tmp', 'temp', 'bin', 'dat', 'file', 'unknown', 'wxfile'}
 PDF_ALLOWED_EXTENSIONS = {'pdf'}
 
 
@@ -77,28 +89,59 @@ def authorize_job(conversion_type):
     )
 
 
-def rollback_conversion_submission(billing, record, billing_confirmed=False):
+def reservation_fields(billing):
+    expiry = billing.get('expires_at')
+    result = {'reservation_expires_at': expiry} if expiry else {}
+    if billing.get('reservation_id'):
+        result['reservation_id'] = billing['reservation_id']
+    return result
+
+
+def submission_conflict_response(error):
+    payload = {'error': str(error), 'status': 'conflict'}
+    if getattr(error, 'code', None) == 'conversion_result_unavailable':
+        payload['code'] = error.code
+    return jsonify(payload), 409
+
+
+def rollback_conversion_submission(billing, record, billing_confirmed=False, *, retry_reservation=False):
     if billing_confirmed or not billing:
+        return
+    # Only the submission which first created this job owns rollback.
+    # A retry can fail after the original was queued or already completed.
+    if (record and record.get('deduplicated')) or (not record and billing.get('idempotent') and not retry_reservation):
         return
     job_id = record.get('job_id') if record else None
     if job_id:
         try:
-            cancelled = cancel_job(job_id, f"user:{billing['user_id']}")
-            if cancelled and cancelled.get('status') in {'finalizing', 'done'}:
+            cancelled = cancel_job(job_id, f"user:{billing['user_id']}", only_unconfirmed=True)
+            if (not cancelled or cancelled.get('status') != 'cancelled'
+                    or cancelled.get('billing_confirmed') or cancelled.get('billing_expired')):
                 return
         except (RedisError, QueueRejected, PermissionError):
-            pass
+            # A concurrent retry may already own a confirmed job.
+            return
+    elif billing.get('reservation_id'):
+        try:
+            if not claim_unsubmitted_reservation(
+                f"user:{billing['user_id']}", billing['request_id'], billing['reservation_id'],
+            ):
+                return
+        except RedisError:
+            return
     try:
-        release_conversion(billing['user_id'], billing['request_id'], job_id)
+        release_conversion(billing['user_id'], billing['request_id'], job_id, **reservation_fields(billing))
     except BillingRejected:
         # A release conflict must not mask the original submission failure.
         pass
 
 
-def confirm_submitted_job(record, user_key):
+def confirm_submitted_job(record, user_key, admission=None):
     """Confirm a submitted job without dropping its replay marker."""
     deduplicated = record.get('deduplicated', False)
-    confirmed = confirm_job_billing(record['job_id'], user_key)
+    expires_at = admission.get('expires_at') if isinstance(admission, dict) else None
+    deadline = {'billing_expires_at': expires_at} if expires_at else {}
+    confirmed = confirm_job_billing(record['job_id'], user_key, **deadline)
     if deduplicated and confirmed:
         # Confirmation reloads the record, so restore response-only replay state.
         confirmed['deduplicated'] = True
@@ -114,7 +157,8 @@ def settle_terminal_conversion_billing(record):
             raise BillingRejected('转换结果确认暂时不可用，请稍后重试', 503) from error
     if not record or record.get('status') not in {'failed', 'cancelled'}:
         return record
-    if record.get('billing_released') is True or record.get('billing_release_conflict') is True:
+    if (record.get('billing_released') is True or record.get('billing_release_conflict') is True
+            or record.get('billing_expired') is True):
         return record
     if not record.get('billing_request_id') or not (
         record.get('job_type') in {'pdf_to_pdf', 'pattern_pdf_to_plt'}
@@ -133,7 +177,7 @@ def settle_terminal_conversion_billing(record):
         raise BillingRejected(
             f'任务已{status_label}，额度释放暂未完成，请稍后重试', 503,
         ) from error
-    if record.get('billing_release_conflict'):
+    if record.get('billing_release_conflict') or record.get('billing_expired'):
         # The conflict is now part of the terminal job; stop polling retries.
         return record
     if not released:
@@ -251,6 +295,9 @@ def job_response(record):
         response['billing_released'] = False
     if record.get('status') == 'done':
         response.update({key: value for key, value in result.items() if key not in {'result_path', 'mime_type'}})
+        result_size = record.get('result_size_bytes') or result_file_size(record.get('result_path'))
+        if result_size > 0:
+            response['result_size_bytes'] = result_size
         if record.get('job_type') == 'plt_to_pdf':
             response['pdf_path'] = url_for('plt.download_pdf', job_id=record['job_id'])
         elif record.get('job_type') == 'pdf_to_pdf':
@@ -265,6 +312,8 @@ def job_response(record):
             preview_id = record['job_id']
             response['status'] = 'preview_ready'
             response['supports_simple_mode'] = True
+            response['supports_simple_layout'] = True
+            response['supports_shared_layout'] = True
             response['preview_id'] = preview_id
             response['pages'] = [
                 {
@@ -291,10 +340,9 @@ def job_response(record):
 @plt_bp.post('/preview')
 def preview_plt():
     uploaded = request.files.get('file')
-    validation_error = validate_upload(uploaded)
+    filename, validation_error = validate_plt_upload(uploaded, request.form.get('original_filename'))
     if validation_error:
         return validation_error
-    filename = safe_uploaded_filename(uploaded.filename)
 
     try:
         enforce_rate_limit(request_user_key(), scope='preview', limit_env='PLT_PREVIEW_RATE_LIMIT_PER_MINUTE')
@@ -302,13 +350,12 @@ def preview_plt():
         return redis_unavailable(error)
     except QueueRejected as error:
         return queue_error(error)
-    source = uploaded.read()
+    source, metadata, error = read_plt_drawing(uploaded)
+    if error:
+        return error
     try:
-        metadata = inspect_plt(
-            source,
-            units_per_inch=int(request.form.get('units_per_inch', 1016)),
-        )
-        document = parse_plt(source, units_per_inch=metadata['units_per_inch'])
+        document = parse_conversion_plt(source, units_per_inch=metadata['units_per_inch'],
+                             **_dash_options(request.form))
         display_bounds = measure_display_bounds(document)
         labels = [
             {'text': shape['text'], 'point': shape['point'], 'bounds_pt': bounds}
@@ -333,40 +380,54 @@ def preview_plt():
 @plt_bp.post('/jobs')
 def create_conversion_job():
     uploaded = request.files.get('file')
-    validation_error = validate_upload(uploaded)
+    filename, validation_error = validate_plt_upload(uploaded, request.form.get('original_filename'))
     if validation_error:
         return validation_error
 
+    source, _, error = read_plt_drawing(uploaded)
+    if error:
+        return error
+    try:
+        options = parse_render_options(request.form)
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 422
     billing = None
     record = None
     billing_confirmed = False
     try:
         billing = authorize_job('plt_to_pdf')
-        source = uploaded.read()
         record = submit_job(
             'plt_to_pdf',
             source,
-            safe_uploaded_filename(request.form.get('original_filename') or uploaded.filename),
-            parse_render_options(request.form) | {
-                'units_per_inch': parse_units_per_inch(request.form),
-            },
+            filename,
+            options,
             f"user:{billing['user_id']}",
             billing_request_id=billing['request_id'],
             billing_access_method=billing.get('access_method'),
             billing_status=billing.get('status'),
             billing_job_id=billing.get('job_id'),
+            **reservation_fields(billing),
         )
-        commit_conversion(billing['user_id'], billing['request_id'], record['job_id'])
+        admission = commit_conversion(billing['user_id'], billing['request_id'], record['job_id'], **reservation_fields(billing))
         billing_confirmed = True
-        record = confirm_submitted_job(record, f"user:{billing['user_id']}")
+        record = confirm_submitted_job(record, f"user:{billing['user_id']}", admission)
+    except ConversionResultReadError:
+        return conversion_result_read_unavailable()
     except SubmissionConflict as error:
-        return jsonify({'error': str(error), 'status': 'conflict'}), 409
+        return submission_conflict_response(error)
     except BillingRejected as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return billing_error(error)
+    except SubmissionStateUncertain as error:
+        return redis_unavailable(error)
     except RedisError as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return redis_unavailable(error)
+    except SubmissionLockBusy as error:
+        return queue_error(error)
+    except SubmissionReservationRejected as error:
+        rollback_conversion_submission(billing, record, billing_confirmed, retry_reservation=True)
+        return queue_error(error)
     except QueueRejected as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return queue_error(error)
@@ -410,19 +471,37 @@ def cancel_conversion_job(job_id):
     return jsonify(job_response(record))
 
 
+def conversion_result_read_unavailable():
+    return jsonify({'error': '暂时无法读取成品，请稍后重试', 'status': 'unavailable'}), 503
+
+
+def _send_conversion_download(record, *, fallback_filename, mimetype, unavailable_message):
+    try:
+        if verified_conversion_result_available(record):
+            output_path = Path(record['result_path'])
+            filename = (record.get('result') or {}).get('filename', fallback_filename)
+            return send_file(
+                output_path, mimetype=mimetype, as_attachment=True,
+                download_name=filename, max_age=0,
+            )
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        # 成品也可能在校验和发送之间按保留期清理。
+        pass
+    except (ConversionResultReadError, OSError):
+        return conversion_result_read_unavailable()
+    return jsonify({'error': unavailable_message}), 404
+
+
 @plt_bp.get('/files/<job_id>.pdf')
 def download_pdf(job_id):
     try:
         record = owned_job(job_id, 'plt_to_pdf')
     except BillingRejected as error:
         return billing_error(error)
-    if not record or record.get('status') != 'done':
-        return jsonify({'error': '文件不存在或已过期'}), 404
-    output_path = Path(record.get('result_path')) if record and record.get('result_path') else None
-    if output_path is None or not output_path.exists():
-        return jsonify({'error': '文件不存在或已过期'}), 404
-    filename = (record.get('result') or {}).get('filename', f'{job_id}.pdf') if record else f'{job_id}.pdf'
-    return send_file(output_path, mimetype='application/pdf', as_attachment=True, download_name=filename, max_age=0)
+    return _send_conversion_download(
+        record, fallback_filename=f'{job_id}.pdf', mimetype='application/pdf',
+        unavailable_message='文件不存在、已过期或不完整',
+    )
 
 
 @pdf_bp.get('/preview/limits')
@@ -439,13 +518,22 @@ def preview_pdf():
     if validation_error:
         return validation_error
     try:
+        simple_mode = parse_pdf_boolean('simple_mode', request.form.get('simple_mode', False))
+        shared_layout = parse_pdf_boolean('shared_layout', request.form.get('shared_layout', False))
+        selection = pdf_selection_id()
+        source = uploaded.read()
+        pdf_page_count(source)
         record = submit_job(
             'pdf_preview',
-            uploaded.read(),
-            safe_uploaded_filename(uploaded.filename),
-            {},
+            source,
+            pdf_source_filename(uploaded.filename),
+            {**({'selection_id': selection} if selection else {}),
+             **({'simple_mode': True} if simple_mode else {}),
+             **({'shared_layout': True} if shared_layout else {})},
             request_user_key(),
         )
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 422
     except RedisError as error:
         return redis_unavailable(error)
     except QueueRejected as error:
@@ -495,18 +583,77 @@ def editor_preview_image(preview_id, page_index):
     return send_file(image_path, mimetype='image/png', max_age=300)
 
 
+def pdf_selection_id():
+    selection = request.form.get('selection_id', '')
+    if selection and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', selection):
+        raise ValueError('PDF 选择标记无效，请重新选择文件')
+    return selection
+
+
+def pdf_source_filename(fallback):
+    original = request.form.get('original_filename', '').strip()
+    return safe_uploaded_filename(original or fallback)
+
+
+def read_completed_pdf_preview(preview_id):
+    # The client already sent these bytes for preview. A reference is accepted
+    # only for its original device and the stored, completed PDF preview.
+    if not request.headers.get('X-Client-Key') or not re.fullmatch(r'[0-9a-f]{32}', preview_id):
+        return None
+    try:
+        stored = read_source_upload(preview_id, 'pdf_preview', request_user_key())
+    except (PermissionError, FileNotFoundError):
+        return None
+    if not stored:
+        return None
+    record, source = stored
+    if record.get('status') != 'done' or not record.get('output_version'):
+        return None
+    fingerprint = submission_fingerprint('pdf_preview', source, record['filename'],
+                                         record.get('options') or {}, record['output_version'])
+    if fingerprint != record.get('fingerprint'):
+        return None
+    # Older previews have no selection identity. Ask the existing upload
+    # fallback for the actual file rather than trusting an unrelated preview.
+    bound_selection = (record.get('options') or {}).get('selection_id')
+    if not bound_selection:
+        return None
+    if bound_selection != pdf_selection_id():
+        raise SubmissionConflict('PDF 预览与当前选择不一致，请重新选择文件')
+    supplied_name = request.form.get('original_filename', '').strip()
+    if supplied_name and safe_uploaded_filename(supplied_name) != record['filename']:
+        raise SubmissionConflict('PDF 文件名与当前预览不一致，请重新选择文件')
+    return record['filename'], source
+
+
 @pdf_bp.post('/jobs')
 def create_pdf_to_plt_job():
     uploaded = request.files.get('file')
-    validation_error = validate_pdf_upload(uploaded)
-    if validation_error:
-        return validation_error
     try:
-        source = uploaded.read()
+        if uploaded is None and request.form.get('preview_id'):
+            stored = read_completed_pdf_preview(request.form['preview_id'])
+            if stored is None:
+                return jsonify({'code': 'preview_source_unavailable',
+                                'error': '原预览文件不可用，请重新上传 PDF'}), 404
+            source_filename, source = stored
+            if len(source) > current_app.config['PLT_MAX_UPLOAD_BYTES']:
+                return jsonify({'error': f"上传文件不能超过 {current_app.config['PLT_MAX_UPLOAD_MB']}MB"}), 413
+        else:
+            validation_error = validate_pdf_upload(uploaded)
+            if validation_error:
+                return validation_error
+            source, source_filename = uploaded.read(), uploaded.filename
         options = parse_pdf_render_options(request.form)
+        pdf_page_count(source)
         options['metadata_mode'] = validate_metadata_mode(
             request.form.get('metadata_mode'), read_pdf_layout_metadata(source)
         )
+    except SubmissionConflict as error:
+        return submission_conflict_response(error)
+    except RedisError as error:
+        return redis_unavailable(error)
+    except QueueRejected as error:
+        return queue_error(error)
     except ValueError as error:
         return jsonify({'error': str(error)}), 422
     billing = None
@@ -517,25 +664,35 @@ def create_pdf_to_plt_job():
         record = submit_job(
             'pdf_to_plt',
             source,
-            safe_uploaded_filename(request.form.get('original_filename') or uploaded.filename),
+            pdf_source_filename(source_filename),
             options,
             f"user:{billing['user_id']}",
             billing_request_id=billing['request_id'],
             billing_access_method=billing.get('access_method'),
             billing_status=billing.get('status'),
             billing_job_id=billing.get('job_id'),
+            **reservation_fields(billing),
         )
-        commit_conversion(billing['user_id'], billing['request_id'], record['job_id'])
+        admission = commit_conversion(billing['user_id'], billing['request_id'], record['job_id'], **reservation_fields(billing))
         billing_confirmed = True
-        record = confirm_submitted_job(record, f"user:{billing['user_id']}")
+        record = confirm_submitted_job(record, f"user:{billing['user_id']}", admission)
+    except ConversionResultReadError:
+        return conversion_result_read_unavailable()
     except SubmissionConflict as error:
-        return jsonify({'error': str(error), 'status': 'conflict'}), 409
+        return submission_conflict_response(error)
     except BillingRejected as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return billing_error(error)
+    except SubmissionStateUncertain as error:
+        return redis_unavailable(error)
     except RedisError as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return redis_unavailable(error)
+    except SubmissionLockBusy as error:
+        return queue_error(error)
+    except SubmissionReservationRejected as error:
+        rollback_conversion_submission(billing, record, billing_confirmed, retry_reservation=True)
+        return queue_error(error)
     except QueueRejected as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return queue_error(error)
@@ -576,7 +733,8 @@ def create_pdf_to_pdf_job():
         except PermissionError as error:
             return jsonify({'error': str(error)}), 403
         if not stored_source:
-            return jsonify({'error': '页数识别结果已过期，请重新选择 PDF'}), 404
+            return jsonify({'code': 'repage_source_unavailable',
+                            'error': '页数识别结果已过期，请重新选择 PDF'}), 404
         source_record, source = stored_source
     else:
         validation_error = validate_pdf_upload(uploaded)
@@ -589,10 +747,9 @@ def create_pdf_to_pdf_job():
     try:
         options = parse_pdf_to_pdf_options(request.form)
         if source_id:
-            source_page_count = int(
-                (source_record.get('options') or {}).get('source_page_count')
-                or pdf_page_count(source)
-            )
+            if len(source) > current_app.config['PLT_MAX_UPLOAD_BYTES']:
+                return jsonify({'error': f"上传文件不能超过 {current_app.config['PLT_MAX_UPLOAD_MB']}MB"}), 413
+            source_page_count = pdf_page_count(source)
             source_filename = source_record.get('filename') or 'upload.pdf'
         else:
             source = uploaded.read()
@@ -606,26 +763,40 @@ def create_pdf_to_pdf_job():
         record = submit_job(
             'pdf_to_pdf',
             source,
-            safe_uploaded_filename(request.form.get('original_filename') or source_filename),
+            pdf_source_filename(source_filename),
             options,
             f"user:{billing['user_id']}",
             billing_request_id=billing['request_id'],
             billing_access_method=billing.get('access_method'),
             billing_status=billing.get('status'),
             billing_job_id=billing.get('job_id'),
+            **reservation_fields(billing),
+            **({'billing_expires_at': billing['expires_at']}
+               if billing.get('access_method') == 'free' and billing.get('expires_at') else {}),
         )
+        admission = None
         if billing.get('access_method') == 'ad':
-            commit_conversion(billing['user_id'], billing['request_id'], record['job_id'])
-        record = confirm_submitted_job(record, f"user:{billing['user_id']}")
+            admission = commit_conversion(billing['user_id'], billing['request_id'], record['job_id'], **reservation_fields(billing))
+            billing_confirmed = True
+        record = confirm_submitted_job(record, f"user:{billing['user_id']}", admission)
         billing_confirmed = True
+    except ConversionResultReadError:
+        return conversion_result_read_unavailable()
     except SubmissionConflict as error:
-        return jsonify({'error': str(error), 'status': 'conflict'}), 409
+        return submission_conflict_response(error)
     except BillingRejected as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return billing_error(error, {'source_page_count': source_page_count})
+    except SubmissionStateUncertain as error:
+        return redis_unavailable(error)
     except RedisError as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return redis_unavailable(error)
+    except SubmissionLockBusy as error:
+        return queue_error(error)
+    except SubmissionReservationRejected as error:
+        rollback_conversion_submission(billing, record, billing_confirmed, retry_reservation=True)
+        return queue_error(error)
     except QueueRejected as error:
         rollback_conversion_submission(billing, record, billing_confirmed)
         return queue_error(error)
@@ -651,7 +822,7 @@ def inspect_pdf_to_pdf_source():
         record = store_source_upload(
             'pdf_to_pdf_source',
             source,
-            safe_uploaded_filename(uploaded.filename),
+            pdf_source_filename(uploaded.filename),
             {'source_page_count': source_page_count, 'has_embedded_layout': has_embedded_layout},
             request_user_key(),
         )
@@ -708,18 +879,9 @@ def download_repaged_pdf(job_id):
         record = owned_job(job_id, 'pdf_to_pdf')
     except BillingRejected as error:
         return billing_error(error)
-    if not record or record.get('status') != 'done':
-        return jsonify({'error': 'PDF 文件不存在或已过期'}), 404
-    output_path = Path(record.get('result_path')) if record.get('result_path') else None
-    if output_path is None or not output_path.exists():
-        return jsonify({'error': 'PDF 文件不存在或已过期'}), 404
-    filename = (record.get('result') or {}).get('filename', f'{job_id}.pdf')
-    return send_file(
-        output_path,
-        mimetype='application/pdf',
-        as_attachment=True,
-        download_name=filename,
-        max_age=0,
+    return _send_conversion_download(
+        record, fallback_filename=f'{job_id}.pdf', mimetype='application/pdf',
+        unavailable_message='PDF 文件不存在、已过期或不完整',
     )
 
 
@@ -783,12 +945,17 @@ def get_pdf_layout_suggestion(job_id):
                 raise ValueError('page_indexes 必须是非空页码索引数组') from None
             if not isinstance(page_indexes, list):
                 raise ValueError('page_indexes 必须是非空页码索引数组')
+        simple_mode = parse_pdf_boolean('simple_mode', request.args.get(
+            'simple_mode', (record.get('options') or {}).get('simple_mode', False)))
+        shared_layout = parse_pdf_boolean('shared_layout', request.args.get('shared_layout', False))
         record = enqueue_pdf_layout_suggestion(
             job_id,
             request_user_key(),
             retry_failed=request.args.get('retry') == '1',
             metadata_mode=metadata_mode,
             page_indexes=page_indexes,
+            **({'simple_mode': True} if simple_mode else {}),
+            **({'shared_layout': True} if shared_layout else {}),
         )
         result = dict(record.get('result') or {})
         cached_suggestion = result.get('layout_suggestion')
@@ -883,13 +1050,10 @@ def download_plt(job_id):
         record = owned_job(job_id, 'pdf_to_plt')
     except BillingRejected as error:
         return billing_error(error)
-    if not record or record.get('status') != 'done':
-        return jsonify({'error': 'PLT 文件不存在或已过期'}), 404
-    output_path = Path(record.get('result_path')) if record and record.get('result_path') else None
-    if output_path is None or not output_path.exists():
-        return jsonify({'error': 'PLT 文件不存在或已过期'}), 404
-    filename = (record.get('result') or {}).get('filename', f'{job_id}.plt') if record else f'{job_id}.plt'
-    return send_file(output_path, mimetype='application/octet-stream', as_attachment=True, download_name=filename, max_age=0)
+    return _send_conversion_download(
+        record, fallback_filename=f'{job_id}.plt', mimetype='application/octet-stream',
+        unavailable_message='PLT 文件不存在、已过期或不完整',
+    )
 
 
 @pdf_bp.post('/attachment/jobs')
@@ -1034,28 +1198,76 @@ def metrics():
     })
 
 
-def validate_upload(uploaded):
-    if uploaded is None or not uploaded.filename:
-        return jsonify({'error': '请选择 PLT 文件'}), 400
-    extension = uploaded.filename.rsplit('.', 1)[-1].lower() if '.' in uploaded.filename else ''
-    if extension not in ALLOWED_EXTENSIONS:
-        return jsonify({'error': '只支持 .plt、.hpgl 或 .txt 文件'}), 415
-    size_error = validate_uploaded_file_size(uploaded)
-    if size_error:
-        return size_error
-    return None
+def _upload_suffix(name):
+    # Do not sanitize an unsupported suffix into an allowed one (e.g. p-l-t).
+    return name.rpartition('.')[2].lower() if '.' in name else ''
+
+
+def _upload_name_allowed(transport, original, allowed):
+    """Accept a temporary basename only with a genuine supported picker name."""
+    if original and _upload_suffix(original) not in allowed:
+        return False
+    extension = _upload_suffix(transport)
+    if extension in allowed:
+        return True
+    return bool(original) and (extension in TEMP_UPLOAD_EXTENSIONS
+                               or _upload_suffix(transport.rstrip()) in allowed)
+
+
+def validate_plt_upload(uploaded, original_filename):
+    original = (original_filename or '').strip()
+    if uploaded is None or not (uploaded.filename or original):
+        return None, (jsonify({'error': '请选择 PLT 文件'}), 400)
+    transport = uploaded.filename or ''
+    if not _upload_name_allowed(transport, original, ALLOWED_EXTENSIONS):
+        return None, (jsonify({'error': '只支持 .plt、.hpgl 或 .txt 文件'}), 415)
+    return safe_uploaded_filename(original or transport), validate_uploaded_file_size(uploaded)
+
+
+def _dash_options(form):
+    # Older clients have no way to display the estimate notice.
+    if str(form.get('allow_dash_estimate', '')).lower() == 'true':
+        return {'allow_dash_estimate': True}
+    return {}
+
+
+def read_plt_drawing(uploaded):
+    """Use the same grammar and original bytes for preview and admission."""
+    maximum = current_app.config['PLT_MAX_UPLOAD_BYTES']
+    source = uploaded.stream.read(maximum + 1)
+    if len(source) > maximum:
+        return None, None, (jsonify({'error': f"上传文件不能超过 {current_app.config['PLT_MAX_UPLOAD_MB']}MB"}), 413)
+    temporary = _upload_suffix(uploaded.filename or '') not in ALLOWED_EXTENSIONS
+    try:
+        # Compact HPGL may start with INSP1. Don't require a delimiter
+        # between valid instructions or silently strip embedded NULs.
+        prefix = strip_conversion_header(source)
+        if prefix.startswith((b'%PDF-', b'PK\x03\x04', b'\x89PNG', b'\xff\xd8', b'GIF8')):
+            raise ValueError('文件内容不是 PLT 绘图，请选择正确的文件')
+        metadata = inspect_plt(source, units_per_inch=parse_units_per_inch(request.form),
+                               include_dimension_bounds=True, **_dash_options(request.form))
+    except (ValueError, OverflowError) as error:
+        status = 415 if temporary else 422
+        message = str(error) if isinstance(error, ValueError) else 'PLT 数值超过可识别范围'
+        if message.startswith('PLT 命令数量过多，'):
+            status = 422
+            message += '。请检查是否有重复图形，或拆分后重新导出。'
+        return None, None, (jsonify({'error': message}), status)
+    try:
+        validate_plt_dimensions(metadata)
+    except ValueError as error:
+        return None, None, (jsonify({'error': str(error)}), 422)
+    metadata.pop('_dimension_bounds', None)
+    return source, metadata, None
 
 
 def validate_pdf_upload(uploaded):
-    if uploaded is None or not uploaded.filename:
+    original = request.form.get('original_filename', '').strip()
+    if uploaded is None or not (uploaded.filename or original):
         return jsonify({'error': '请选择 PDF 文件'}), 400
-    extension = uploaded.filename.rsplit('.', 1)[-1].lower() if '.' in uploaded.filename else ''
-    if extension not in PDF_ALLOWED_EXTENSIONS:
+    if not _upload_name_allowed(uploaded.filename or '', original, PDF_ALLOWED_EXTENSIONS):
         return jsonify({'error': '只支持 .pdf 文件'}), 415
-    size_error = validate_uploaded_file_size(uploaded)
-    if size_error:
-        return size_error
-    return None
+    return validate_uploaded_file_size(uploaded)
 
 
 def validate_uploaded_file_size(uploaded):
@@ -1143,6 +1355,12 @@ def parse_render_options(form):
         except (TypeError, ValueError, OverflowError, json.JSONDecodeError):
             raise ValueError(f'{name} 参数无效')
 
+    grid = {}
+    if 'preview_rows' in form or 'preview_columns' in form:
+        for name in ('preview_rows', 'preview_columns'):
+            grid[name] = _parse_page_index(form.get(name))
+            if grid[name] < 1:
+                raise ValueError('预览行列数无效，请重新排版')
     return {
         'units_per_inch': parse_units_per_inch(form),
         'paper_size': str(form.get('paper_size', 'A4')).upper(),
@@ -1153,6 +1371,8 @@ def parse_render_options(form):
         'show_page_number': boolean('show_page_number', True),
         'enabled_pages': page_indexes('enabled_pages'),
         'disabled_pages': page_indexes('disabled_pages'),
+        **grid,
+        **_dash_options(form),
     }
 
 
@@ -1206,6 +1426,8 @@ def parse_pdf_render_options(form):
         raise ValueError('output_rotation 参数无效') from error
     if output_rotation not in {0, 90, 180, 270}:
         raise ValueError('output_rotation 只支持 0、90、180、270')
+    page_crop_margins = parse_page_crop_margins(form.get('page_crop_margins_mm'))
+    fit_cells = parse_pdf_boolean('fit_cropped_cells', form.get('fit_cropped_cells', False))
     return {
         'units_per_inch': parse_units_per_inch(form),
         'rows': max(1, min(24, int(number('rows', 1)))),
@@ -1219,9 +1441,13 @@ def parse_pdf_render_options(form):
         'line_width_mm': number('line_width_mm', DEFAULT_PDF_TO_PLT_LINE_WIDTH_MM),
         'enabled_pages': enabled_pages,
         'page_slots': page_slots,
+        **({'page_crop_margins_mm': page_crop_margins} if page_crop_margins else {}),
+        **({'fit_cropped_cells': True} if fit_cells else {}),
         'output_rotation': output_rotation,
         'metadata_mode': form.get('metadata_mode'),
         **({'simple_mode': True} if parse_pdf_boolean('simple_mode', form.get('simple_mode', False)) else {}),
+        **({'allow_plain_fallback': True} if parse_pdf_boolean(
+            'allow_plain_fallback', form.get('allow_plain_fallback', False)) else {}),
         'preserve_outer_edges': parse_preserve_outer_edges(form.get('preserve_outer_edges', False)),
     }
 
@@ -1230,4 +1456,7 @@ def parse_pdf_to_pdf_options(form):
     paper_size = str(form.get('paper_size', '')).upper()
     if paper_size not in SUPPORTED_PAPER_SIZES | {SINGLE_PAGE_PAPER_SIZE}:
         raise ValueError('目标纸张只支持整张单页或 A0、A1、A2、A3、A4')
-    return {'paper_size': paper_size}
+    options = {'paper_size': paper_size}
+    if parse_pdf_boolean('allow_pagewise_fallback', form.get('allow_pagewise_fallback', False)):
+        options['allow_pagewise_fallback'] = True
+    return options

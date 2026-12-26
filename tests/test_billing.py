@@ -1,7 +1,10 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from app.billing import BillingRejected, authorize_conversion, commit_conversion, identify_user, release_conversion
+from app.billing import (
+    BillingRejected, authorize_conversion, commit_conversion, identify_user,
+    release_conversion, verify_completed_conversion,
+)
 from app.routes import rollback_conversion_submission
 from app.tasks import (
     commit_successful_conversion_billing,
@@ -11,6 +14,19 @@ from app.tasks import (
 
 
 class BillingTest(unittest.TestCase):
+    @patch.dict('os.environ', {'CONVERSION_SERVICE_TOKEN': 'offline'})
+    @patch('app.billing._json_request')
+    def test_verify_completed_requires_consistent_http_and_body_statuses(self, request):
+        for http_status, body_code, expected_error in ((200, 200, None), (200, 409, 503), (409, 409, 409)):
+            with self.subTest(http_status=http_status, body_code=body_code):
+                request.return_value = (http_status, {'code': body_code, 'data': {'completed': True}})
+                if expected_error is None:
+                    self.assertTrue(verify_completed_conversion(42, 'request-1', 'job-1'))
+                else:
+                    with self.assertRaises(BillingRejected) as raised:
+                        verify_completed_conversion(42, 'request-1', 'job-1')
+                    self.assertEqual(raised.exception.status_code, expected_error)
+
     @patch('app.routes.release_conversion')
     @patch('app.routes.cancel_job')
     def test_submit_rollback_does_not_release_ready_result(self, cancel, release):
@@ -160,7 +176,7 @@ class BillingTest(unittest.TestCase):
             {'job_id': 'job-1'},
         )
 
-        cancel.assert_called_once_with('job-1', 'user:42')
+        cancel.assert_called_once_with('job-1', 'user:42', only_unconfirmed=True)
         release.assert_called_once_with(42, 'conflict-request', 'job-1')
 
     @patch('app.tasks.update_job')

@@ -15,6 +15,14 @@ from app.job_queue import cancel_job, confirm_job_billing, job_record_ttl, load_
 from app.tasks import _execute, execute_job, mark_job_stopped
 
 
+def vector_fixture(pages):
+    with pymupdf.open() as document:
+        for i in range(pages):
+            page = document.new_page(width=300, height=420)
+            page.draw_line((30, 50 + i), (210, 60))
+        return document.tobytes()
+
+
 class MemoryLock:
     def acquire(self, blocking=True):
         return True
@@ -154,13 +162,14 @@ class PdfToPdfTest(unittest.TestCase):
 
     def test_repage_route_reuses_inspected_source_without_second_upload(self):
         app = create_app()
+        source = vector_fixture(5)
         with patch('app.routes.redis_connection', return_value=self.redis), \
                 patch('app.job_queue.redis_connection', return_value=self.redis), \
                 patch('app.routes.pdf_page_count', return_value=5):
             inspect_response = app.test_client().post(
                 '/api/v1/pdf/repage/inspect',
                 headers={'X-Client-Key': 'page-count-client'},
-                data={'file': (io.BytesIO(b'%PDF-cached'), 'cached.pdf')},
+                data={'file': (io.BytesIO(source), 'cached.pdf')},
             )
         self.assertEqual(inspect_response.status_code, 200)
         inspected = inspect_response.get_json()
@@ -186,7 +195,7 @@ class PdfToPdfTest(unittest.TestCase):
         record = load_job(body['job_id'], self.redis)
         self.assertEqual(record['filename'], 'cached.pdf')
         with open(record['input_path'], 'rb') as source_file:
-            self.assertEqual(source_file.read(), b'%PDF-cached')
+            self.assertEqual(source_file.read(), source)
 
     def test_route_creates_one_reserved_pdf_to_pdf_job_without_charging_early(self):
         app = create_app()
@@ -1097,10 +1106,10 @@ class PdfToPdfTest(unittest.TestCase):
         with patch('app.services.pdf_to_pdf.pdf_page_count', return_value=3), \
                 patch('app.services.pdf_to_pdf.optimize_pdf_layout', return_value=suggestion), \
                 patch('app.services.pdf_to_pdf.convert_pdf_to_plt', return_value=(b'IN;SP0;', {'rows': 2})) as to_plt, \
-                patch('app.services.pdf_to_pdf.parse_plt', return_value=parsed) as parse, \
+                patch('app.services.pdf_to_pdf.parse_conversion_plt', return_value=parsed) as parse, \
                 patch('app.services.pdf_to_pdf.render_pdf', return_value=(b'%PDF-result', {'page_count': 3})) as to_pdf:
             pdf, result = convert_pdf_to_pdf(
-                b'%PDF-source',
+                vector_fixture(3),
                 {'paper_size': 'A2', 'source_page_count': 3},
             )
 
@@ -1131,7 +1140,7 @@ class PdfToPdfTest(unittest.TestCase):
             'reason': '接缝证据不足',
         }), patch('app.services.pdf_to_pdf.convert_pdf_to_plt') as to_plt:
             with self.assertRaisesRegex(ValueError, '无法可靠识别'):
-                convert_pdf_to_pdf(b'%PDF-source', {'paper_size': 'A4'})
+                convert_pdf_to_pdf(vector_fixture(6), {'paper_size': 'A4'})
 
         to_plt.assert_not_called()
 
@@ -1142,9 +1151,9 @@ class PdfToPdfTest(unittest.TestCase):
         with patch('app.services.pdf_to_pdf.pdf_page_count', return_value=1), \
                 patch('app.services.pdf_to_pdf.optimize_pdf_layout') as optimize, \
                 patch('app.services.pdf_to_pdf.convert_pdf_to_plt', return_value=(b'IN;SP0;', {})) as to_plt, \
-                patch('app.services.pdf_to_pdf.parse_plt', return_value=parsed), \
+                patch('app.services.pdf_to_pdf.parse_conversion_plt', return_value=parsed), \
                 patch('app.services.pdf_to_pdf.render_pdf', return_value=(b'%PDF-result', {})):
-            convert_pdf_to_pdf(b'%PDF-source', {'paper_size': 'A4'})
+            convert_pdf_to_pdf(vector_fixture(1), {'paper_size': 'A4'})
 
         optimize.assert_not_called()
         source_options = to_plt.call_args.args[1]

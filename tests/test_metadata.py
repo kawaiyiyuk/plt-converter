@@ -210,13 +210,13 @@ class PltMetadataTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'units_per_inch'):
             inspect_plt(b'IN;PU0,0;PD1016,1016;', units_per_inch=10 ** 309)
 
-    def test_ignores_non_finite_coordinates(self):
-        metadata = inspect_plt(b'IN;PU0,0;PDNaN,1,Infinity,2,1016,1016;')
+    def test_non_finite_numbers_never_change_coordinate_pairing(self):
+        from app.services.plt_conversion_parser import parse_conversion_plt
 
-        self.assertTrue(all(
-            value == value and value not in (float('inf'), float('-inf'))
-            for value in (metadata['min_x'], metadata['min_y'], metadata['max_x'], metadata['max_y'])
-        ))
+        for token in (b'NaN', b'Infinity', b'1e999'):
+            for parser in (inspect_plt, parse_conversion_plt):
+                with self.subTest(token=token, parser=parser.__name__), self.assertRaisesRegex(ValueError, 'PD'):
+                    parser(b'IN;PU0,0;PD' + token + b',1,1016,1016;')
 
 
 if __name__ == '__main__':

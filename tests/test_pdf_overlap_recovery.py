@@ -6,9 +6,22 @@ from unittest.mock import patch
 
 import pymupdf
 
-from app.services.plt_parser import parse_plt
+from app.services.pdf_to_plt import convert_pdf_to_plt, extract_layout_pages
+from app.services.plt_conversion_parser import parse_conversion_plt as parse_plt
 from app.tasks import _execute
-from app.services.pdf_to_plt import convert_pdf_to_plt
+
+
+OUTPUT_LIMITS = {
+    'PDF_MAX_OUTPUT_SEGMENTS': '1000',
+    'PLT_MAX_PATHS': '100000',
+    'PLT_MAX_POINTS': '500000',
+    'PLT_MAX_COMMANDS': '250000',
+}
+CAPACITY_CASES = (
+    ('PLT_MAX_PATHS', '100', 'PLT 路径过多'),
+    ('PLT_MAX_POINTS', '1000', 'PLT 坐标点过多'),
+    ('PLT_MAX_COMMANDS', '1000', 'PLT 命令数量过多'),
+)
 
 
 def drawing_page(document, lines):
@@ -102,3 +115,55 @@ class PdfOverlapRecoveryTest(unittest.TestCase):
         with patch.dict(os.environ, {'PDF_MAX_OUTPUT_SEGMENTS': '1000'}):
             with self.assertRaisesRegex(ValueError, '线条数量'):
                 self.convert_job(source, {})
+
+    def test_path_point_and_command_limits_recover_only_when_enabled(self):
+        a, b = (10, 10), (20, 20)
+        nearby = ((10, 10.1), (20, 20.1))
+        partial = ((15, 15), (40, 40))
+        with pymupdf.open() as document:
+            drawing_page(document, [(a, b)] * 510 + [(b, a), nearby, partial])
+            source = document.tobytes()
+
+        options = {'units_per_inch': 720}
+        for limit, threshold, message in CAPACITY_CASES:
+            with self.subTest(limit=limit), patch.dict(os.environ, {**OUTPUT_LIMITS, limit: threshold}), \
+                    patch('app.services.pdf_to_plt.extract_layout_pages', wraps=extract_layout_pages) as extract:
+                with self.assertRaisesRegex(ValueError, message):
+                    convert_pdf_to_plt(source, options)
+                self.assertEqual(extract.call_count, 1)
+                extract.reset_mock()
+
+                plt, layout = self.convert_job(source, options)
+                self.assertEqual(extract.call_count, 2)
+                self.assertIs(layout['merged_overlaps'], True)
+                expected = (
+                    b'IN;WU0;SP1;PW1;PU100,1100;PD100,1100,200,1000;'
+                    b'PU100,1099;PD100,1099,200,999;PU150,1050;PD150,1050,400,800;PU;SP0;'
+                )
+                self.assertEqual(plt, expected)
+                self.assertEqual(len(parse_plt(plt, 720)['shapes']), 3)
+                self.assertEqual((layout['width_mm'], layout['height_mm']), (42.33, 42.33))
+
+    def test_distinct_geometry_still_hits_each_plt_capacity_after_one_retry(self):
+        with pymupdf.open() as document:
+            drawing_page(document, [((10, i / 5 + 1), (80, i / 5 + 1)) for i in range(510)])
+            source = document.tobytes()
+
+        for limit, threshold, message in CAPACITY_CASES:
+            with self.subTest(limit=limit), patch.dict(os.environ, {**OUTPUT_LIMITS, limit: threshold}), \
+                    patch('app.services.pdf_to_plt.extract_layout_pages', wraps=extract_layout_pages) as extract:
+                with self.assertRaisesRegex(ValueError, f'合并完全重合的线段后.*{message}'):
+                    self.convert_job(source, {})
+                self.assertEqual(extract.call_count, 2)
+
+    def test_exceeding_physical_dimensions_does_not_trigger_recovery(self):
+        with pymupdf.open() as document:
+            page = document.new_page(width=400, height=120)
+            page.draw_line((10, 10), (350, 10))
+            source = document.tobytes()
+
+        with patch.dict(os.environ, {**OUTPUT_LIMITS, 'PLT_MAX_DIMENSION_MM': '100'}), \
+                patch('app.services.pdf_to_plt.extract_layout_pages', wraps=extract_layout_pages) as extract:
+            with self.assertRaisesRegex(ValueError, 'PLT 尺寸过大'):
+                self.convert_job(source, {})
+            self.assertEqual(extract.call_count, 1)

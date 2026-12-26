@@ -11,7 +11,7 @@ from app.job_queue import (
     pdf_layout_queue,
     redis_connection,
 )
-from app.tasks import reconcile_finalizing_jobs
+from app.tasks import mark_work_horse_exit, reconcile_finalizing_jobs
 
 
 LOGGER = logging.getLogger(__name__)
@@ -25,6 +25,22 @@ def worker_queues(connection, role=None):
     if selected_role == 'layout':
         return [pdf_layout_queue(connection)]
     raise ValueError(f'不支持的 Worker 角色：{selected_role}')
+
+
+def on_conversion_child_exit(job, _pid, _status, _usage):
+    try:
+        mark_work_horse_exit(job)
+    except Exception:
+        # Let RQ finish recording the failed attempt. The cleanup loop can
+        # reconcile the application status once Redis is available again.
+        LOGGER.exception('Failed to settle terminated conversion %s', job.id)
+
+
+def worker_for_role(connection, role):
+    return Worker(
+        worker_queues(connection, role), connection=connection,
+        work_horse_killed_handler=on_conversion_child_exit if role == 'conversion' else None,
+    )
 
 
 def cleanup_loop():
@@ -42,4 +58,4 @@ if __name__ == '__main__':
     role = os.getenv('PLT_WORKER_ROLE', 'conversion').strip().lower()
     if role == 'conversion':
         threading.Thread(target=cleanup_loop, daemon=True).start()
-    Worker(worker_queues(connection, role), connection=connection).work(with_scheduler=False)
+    worker_for_role(connection, role).work(with_scheduler=False)
