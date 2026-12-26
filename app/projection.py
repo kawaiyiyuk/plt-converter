@@ -761,7 +761,9 @@ def apply_layout(document_id):
         return jsonify(error='排版方式只支持 auto 或 manual'),400
     try:
         layout = build_layout(meta['pages'],options.get('rows'),options.get('columns'),options.get('order'),
-                              options.get('crop_margins_mm') or {},options.get('page_slots'),options.get('source') or method,indexes,options.get('source_rects_mm'))
+                              options.get('crop_margins_mm') or {},options.get('page_slots'),options.get('source') or method,indexes,options.get('source_rects_mm'),
+                              page_crop_margins_mm=options.get('page_crop_margins_mm'),
+                              preserve_outer_edges=options.get('preserve_outer_edges',False))
         layout.update(selection_details(meta,indexes))
     except ValueError as error:
         return jsonify(error=str(error)),400

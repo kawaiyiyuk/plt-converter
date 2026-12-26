@@ -92,6 +92,58 @@ def _execute(folder_string):
         return _execute_locked(folder_string)
 
 
+class ClientResultModeError(ValueError):
+    code = 'client_result_invalid'
+
+
+def _client_result_mode(payload):
+    source = payload.get('source') if isinstance(payload, dict) else None
+    if not isinstance(source, dict):
+        raise ValueError('invalid client result source')
+    if 'recognition_mode' not in source:
+        return None
+    mode = source['recognition_mode']
+    if mode not in ('strict', 'relaxed'):
+        raise ValueError('invalid client result recognition mode')
+    return mode
+
+
+def _queued_recognition_mode(folder, meta, *, client_payload=None, legacy_browser_mode=None):
+    """核对队列、客户端载荷和已落盘索引中的识别模式证据。"""
+    modes = set()
+    if 'recognition_mode' in meta:
+        mode = meta['recognition_mode']
+        if mode not in ('strict', 'relaxed'):
+            raise ValueError('invalid queued recognition mode')
+        modes.add(mode)
+    browser = meta.get('origin') == 'browser'
+    if browser:
+        if client_payload is not None:
+            modes.add(_client_result_mode(client_payload))
+        else:
+            try:
+                payload = json.loads((folder / 'client-result.json').read_bytes())
+            except FileNotFoundError:
+                pass
+            else:
+                modes.add(_client_result_mode(payload))
+    try:
+        index = json.loads((folder / 'index.json').read_bytes())
+    except FileNotFoundError:
+        pass
+    else:
+        indexed_mode = _client_result_mode(index)
+        # 旧 worker 会丢掉浏览器模式，索引缺字段时不能视为严格。
+        if indexed_mode is not None:
+            modes.add(indexed_mode)
+    if len(modes) > 1:
+        raise ValueError('conflicting recognition mode evidence')
+    if modes:
+        return modes.pop()
+    # 旧服务端仅支持严格识别。旧浏览器归档须由精确匹配的请求补足证据。
+    return legacy_browser_mode if browser else 'strict'
+
+
 def _execute_locked(folder_string):
     from .services.pattern_layout_api import export_project
     from .services.pattern_layout_variants import recognize_with_variants as recognize_source
@@ -103,11 +155,37 @@ def _execute_locked(folder_string):
         raw=(folder/'source.plt').read_bytes()
         if meta['kind']=='recognize':
             client_payload=None
+            payload_data=b''
             if meta.get('origin')=='browser':
                 from .services.pattern_layout_client_result import verify_client_result
-                client_payload=json.loads((folder/'client-result.json').read_bytes())
+                payload_data=(folder/'client-result.json').read_bytes()
+                client_payload=json.loads(payload_data)
+                try:
+                    mode=_queued_recognition_mode(folder,meta,client_payload=client_payload)
+                except ValueError as error:
+                    raise ClientResultModeError(str(error)) from error
+                if mode is None:
+                    raise ClientResultModeError('browser recognition mode is missing')
+                meta['recognition_mode']=mode
                 result=verify_client_result(raw,client_payload)
-            else:result=recognize_source(raw,meta['filename'])
+            else:
+                if meta.get('recognition_mode') is None:
+                    mode=_queued_recognition_mode(folder,meta)
+                    if mode is None:raise ValueError('invalid recognition mode')
+                    meta['recognition_mode']=mode
+                result=recognize_source(raw,meta['filename'],recognition_mode=meta.get('recognition_mode','strict'))
+            reported_mode=result.get('source',{}).get('recognition_mode')
+            if reported_mode!=meta['recognition_mode']:
+                raise ValueError('recognition mode mismatch')
+            # Legacy queued tasks still carry the mode-less content key. Upgrade
+            # it once the executed mode is proven so same-request retries match.
+            new_content_key=hashlib.sha256(
+                ('recognize:'+meta['recognition_mode']+':'+hashlib.sha256(raw).hexdigest()).encode()+payload_data
+            ).hexdigest()
+            old_content_key=meta.get('content_key')
+            meta['content_key']=new_content_key
+            if old_content_key and meta.get('request_key')==hashlib.sha256(old_content_key.encode()).hexdigest():
+                meta['request_key']=hashlib.sha256(new_content_key.encode()).hexdigest()
             from .services.pattern_layout_resources import write_resources
             output_bytes=write_resources(folder,result,meta['result_budget_bytes'])
             if client_payload is not None:
@@ -258,41 +336,85 @@ class DiskQueue:
                     with self.lock:
                         shutil.rmtree(folder);self.futures.pop(identifier,None)
 
-    def submit(self,upload,kind,owner,project=None,idempotency_key=None,payload=None,origin=None):
+    def submit(self,upload,kind,owner,project=None,idempotency_key=None,payload=None,origin=None,recognition_mode=None):
         # Werkzeug has already spooled large uploads to disk. Determine file
         # length without reading each queued source into Python/RQ memory.
+        browser = kind == 'recognize' and origin == 'browser'
+        if browser:
+            try:
+                payload_mode = _client_result_mode(json.loads(payload))
+            except (TypeError, ValueError) as error:
+                raise ClientResultModeError('invalid browser recognition mode') from error
+            if recognition_mode is not None and recognition_mode != payload_mode:
+                raise ClientResultModeError('conflicting browser recognition mode')
+            recognition_mode = payload_mode
+        elif kind == 'recognize':
+            if recognition_mode is None:
+                recognition_mode = 'strict'
+            if recognition_mode not in ('strict', 'relaxed'):
+                raise ValueError('invalid_recognition_mode')
         stream=upload.stream;stream.seek(0,2);size=stream.tell();stream.seek(0)
         project_data=json.dumps(project,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode() if project is not None else b''
         payload_data=payload if payload is not None else b''
         digest=hashlib.sha256()
         while chunk:=stream.read(1024*1024):digest.update(chunk)
         stream.seek(0)
-        content_key=hashlib.sha256((kind+':'+digest.hexdigest()).encode()+project_data+payload_data).hexdigest()
+        digest_hex=digest.hexdigest()
+        legacy_content_key=hashlib.sha256((kind+':'+digest_hex).encode()+project_data+payload_data).hexdigest()
+        if kind=='recognize' and recognition_mode is not None:
+            content_key=hashlib.sha256((kind+':'+recognition_mode+':'+digest_hex).encode()+project_data+payload_data).hexdigest()
+        else:
+            content_key=legacy_content_key
         request_key=hashlib.sha256((idempotency_key or content_key).encode()).hexdigest()
+        legacy_request_key=hashlib.sha256(legacy_content_key.encode()).hexdigest()
         reserved=size+len(project_data)+len(payload_data)+self.result_budget+4096
         with self.lock:
             self.reap();used=0
+            acknowledged_replay = None
             for folder in self.root.iterdir():
                 if folder.is_dir():
                     meta=self.read(folder.name)
                     if meta:
                         used+=meta['reserved_bytes']
-                        if meta.get('owner_sha256')==owner and meta.get('request_key')==request_key and (idempotency_key or meta['status'] in ('queued','processing','done')):
-                            if meta['content_key']!=content_key:raise ValueError('idempotency key reused with different payload')
-                            # An ACKed recognition keeps a light operation tombstone,
-                            # not reusable geometry. A new attachment with identical
-                            # bytes must receive a new archive; explicit same-operation
-                            # idempotency still preserves its original job identity.
+                        request_matches=meta.get('request_key')==request_key or (
+                            not idempotency_key and kind=='recognize' and meta.get('kind')=='recognize'
+                            and meta.get('request_key')==legacy_request_key
+                        )
+                        if meta.get('owner_sha256')==owner and request_matches and (idempotency_key or meta['status'] in ('queued','processing','done')):
+                            if meta['kind'] != kind or meta['content_key'] not in (content_key, legacy_content_key):
+                                raise ValueError('idempotency key reused with different payload')
+                            legacy_browser = browser and meta['content_key'] == legacy_content_key
+                            if kind == 'recognize':
+                                if meta.get('origin') != origin:
+                                    raise ValueError('idempotency key reused across recognition origins')
+                                # 旧内容键覆盖原 PLT 和完整原始 JSON。逐字节重放可还原其中
+                                # 的模式，包括 ACK 已删除原载荷的情况。已存证据仍须一致。
+                                actual_mode = _queued_recognition_mode(
+                                    folder, meta, legacy_browser_mode=recognition_mode if legacy_browser else None,
+                                )
+                                if actual_mode != recognition_mode:
+                                    raise ValueError('idempotency key reused with different payload')
                             unavailable=meta['kind']=='recognize' and meta['status']=='done' and (meta.get('archive_acknowledged') or not (folder/'archive.zip').is_file())
-                            if unavailable and not idempotency_key:continue
+                            if unavailable and not idempotency_key:
+                                # 先找仍可取档的任务。旧浏览器 ACK 记录可能已有多份，
+                                # 只在无法取档时复用最新的已确认旧任务身份。
+                                if legacy_browser and meta.get('archive_acknowledged'):
+                                    if acknowledged_replay is None or meta['queued_at'] > acknowledged_replay['queued_at']:
+                                        acknowledged_replay = meta
+                                continue
                             return meta,self.futures.get(meta['id'])
                     else: used+=sum(p.stat().st_size for p in folder.rglob('*') if p.is_file())
+            if acknowledged_replay is not None:
+                return acknowledged_replay,self.futures.get(acknowledged_replay['id'])
+            if browser and recognition_mode is None:
+                raise ClientResultModeError('browser recognition mode is missing')
             if used+reserved>self.budget or shutil.disk_usage(self.root).free<reserved:
                 raise OSError('operator-configured temporary queue storage unavailable')
             identifier=uuid.uuid4().hex;folder=self.root/identifier;folder.mkdir(mode=0o700)
             meta={'id':identifier,'status':'queued','kind':kind,'queued_at':time.time(),'filename':Path(upload.filename or 'source.plt').name,
                   'owner_sha256':owner,'request_key':request_key,'content_key':content_key,
                   'reserved_bytes':reserved,'result_budget_bytes':self.result_budget,'retention_seconds':self.retention,'restart_count':0}
+            if kind=='recognize':meta['recognition_mode']=recognition_mode
             if origin is not None:meta['origin']=origin
             try:
                 with (folder/'source.plt').open('xb') as target:shutil.copyfileobj(stream,target,1024*1024)
@@ -388,7 +510,10 @@ def create_app():
     def recognize():
         upload=request.files.get('file')
         if upload is None:return jsonify(error='file required'),400
-        try:meta,_future=queue.submit(upload,'recognize',owner_digest(),idempotency_key=request.headers.get('X-Idempotency-Key'))
+        recognition_mode=request.form.get('recognition_mode',request.args.get('recognition_mode','strict'))
+        if recognition_mode not in ('strict','relaxed'):
+            return jsonify(error='识别模式无效',error_code='invalid_recognition_mode'),400
+        try:meta,_future=queue.submit(upload,'recognize',owner_digest(),idempotency_key=request.headers.get('X-Idempotency-Key'),recognition_mode=recognition_mode)
         except OSError as error:return jsonify(error=MESSAGES['storage_unavailable'],error_code='storage_unavailable',status='storage_unavailable'),503
         except ValueError as error:return jsonify(error=MESSAGES['idempotency_conflict'],error_code='idempotency_conflict',status='idempotency_conflict'),409
         return jsonify(id=meta['id'],status=meta['status'],retention_seconds=queue.retention),202
@@ -403,9 +528,12 @@ def create_app():
         try:payload_bytes=decompress_client_result(raw_gzip)
         except ClientResultTooLarge:return jsonify(error=MESSAGES['client_result_too_large'],error_code='client_result_too_large'),413
         except ValueError:return jsonify(error=MESSAGES['client_result_invalid'],error_code='client_result_invalid'),400
-        try:json.loads(payload_bytes)
-        except (ValueError,UnicodeError):return jsonify(error=MESSAGES['client_result_invalid'],error_code='client_result_invalid'),400
-        try:meta,_future=queue.submit(upload,'recognize',owner_digest(),idempotency_key=request.headers.get('X-Idempotency-Key'),payload=payload_bytes,origin='browser')
+        query_mode=request.args.get('recognition_mode')
+        form_mode=request.form.get('recognition_mode',query_mode)
+        if query_mode is not None and query_mode!=form_mode:
+            return jsonify(error=MESSAGES['client_result_invalid'],error_code='client_result_invalid'),400
+        try:meta,_future=queue.submit(upload,'recognize',owner_digest(),idempotency_key=request.headers.get('X-Idempotency-Key'),payload=payload_bytes,origin='browser',recognition_mode=form_mode)
+        except ClientResultModeError:return jsonify(error=MESSAGES['client_result_invalid'],error_code='client_result_invalid'),400
         except OSError as error:return jsonify(error=MESSAGES['storage_unavailable'],error_code='storage_unavailable',status='storage_unavailable'),503
         except ValueError as error:return jsonify(error=MESSAGES['idempotency_conflict'],error_code='idempotency_conflict',status='idempotency_conflict'),409
         return jsonify(id=meta['id'],status=meta['status'],retention_seconds=queue.retention),202
@@ -418,7 +546,18 @@ def create_app():
             if (queue.root/identifier/'cancel').exists() and meta['status'] in ('queued','processing'):meta['status']='cancelling'
             public={key:meta[key] for key in ('id','status','queued_at','started_at','finished_at','restart_count','error','error_code','archive_sha256','archive_acknowledged','retention_seconds') if key in meta}
             if meta['status']=='done':
-                if meta['kind']=='recognize':public['result']=json.loads((queue.root/identifier/'index.json').read_bytes())
+                if meta['kind']=='recognize':
+                    index = json.loads((queue.root / identifier / 'index.json').read_bytes())
+                    public['result'] = index
+                    source = index.get('source')
+                    content_key = meta.get('content_key')
+                    if (meta.get('origin') == 'browser' and 'recognition_mode' not in meta
+                            and isinstance(source, dict) and 'recognition_mode' not in source
+                            and not meta.get('archive_acknowledged')
+                            and isinstance(content_key, str) and len(content_key) == 64
+                            and all(char in '0123456789abcdef' for char in content_key)):
+                        # 原归档未记录模式。上游凭旧内容键核对原件及浏览器审计载荷。
+                        public['legacy_browser_content_key'] = content_key
                 else:public['result_ready']=True
             return jsonify(public),202 if meta['status'] in ('queued','processing','cancelling') else 200
 

@@ -19,7 +19,7 @@ import unittest
 
 
 LEGACY_PROOF = None
-LEGACY_FILES = ('app/billing.py', 'app/job_queue.py', 'app/routes.py', 'app/tasks.py',
+LEGACY_FILES = ('app/__init__.py', 'app/billing.py', 'app/job_queue.py', 'app/routes.py', 'app/tasks.py',
                 'app/services/__init__.py', 'app/services/converter.py',
                 'app/services/number_tokens.py', 'app/services/pdf_layout_optimizer.py',
                 'app/services/pdf_metadata.py', 'app/services/pdf_renderer.py',
@@ -49,6 +49,7 @@ class ProjectionBaseCompatibilityTests(unittest.TestCase):
         script = (root / 'scripts/deploy-projector.sh').read_text()
         files_line = next(line for line in script.splitlines() if line.startswith('files = '))
         allowed = set(ast.literal_eval(files_line.partition('=')[2].strip()))
+        copied = {'Dockerfile.projection'}
         for line in (root / 'Dockerfile.projection').read_text().splitlines():
             if not line.startswith('COPY '):
                 continue
@@ -58,7 +59,8 @@ class ProjectionBaseCompatibilityTests(unittest.TestCase):
                 sources = list(source.rglob('*')) if source.is_dir() else [source]
                 for path in sources:
                     if path.is_file():
-                        self.assertIn(str(path.relative_to(root)), allowed)
+                        copied.add(str(path.relative_to(root)))
+        self.assertEqual(copied, allowed)
 
     def test_selection_and_manual_layout_keep_original_page_indexes(self):
         from app.projection_page_filter import normalize_selection
@@ -122,10 +124,10 @@ class ProjectionBaseCompatibilityTests(unittest.TestCase):
             self.assertFalse(packaged)
             self.assertEqual(Path(engine.__file__), Path(legacy.__file__))
 
-    def test_private_runtime_imports_with_only_dockerfile_packaged_files(self):
-        """The image copies a fixed file list; module-level imports must stay inside it."""
+    def test_private_runtime_runs_with_only_dockerfile_packaged_files(self):
+        """启动及有编号正文的分析都必须在独立打包的依赖内完成。"""
         import app.projection_pdf_runtime as runtime
-        candidate = Path(runtime.__file__).parents[1]
+        candidate = Path(__file__).resolve().parents[1]
         copy_line = next(line for line in (candidate / 'Dockerfile.projection').read_text().splitlines()
                          if line.startswith('COPY ') and line.rstrip().endswith('./app/_projection_pdf/'))
         packaged_files = shlex.split(copy_line)[1:-1]
@@ -137,7 +139,19 @@ class ProjectionBaseCompatibilityTests(unittest.TestCase):
             shutil.copy2(runtime.__file__, package / 'projection_pdf_runtime.py')
             for name in packaged_files:
                 shutil.copy2(candidate / name, package / '_projection_pdf' / Path(name).name)
-            result = subprocess.run([sys.executable, '-c', 'import app.projection_pdf_runtime'],
+            script = """
+from app.projection_pdf_runtime import load_fitz, optimize_pdf_layout, shared_layout
+fitz = load_fitz()
+with fitz.open() as document:
+    for index in range(6):
+        page = document.new_page(width=200, height=240)
+        page.draw_rect(fitz.Rect(20, 20, 180, 220))
+        page.insert_text((50, 100), f'{index+1} / 6')
+    assert shared_layout.verified_stitch_suggestion(document, list(range(6)), fitz) is None
+    result = optimize_pdf_layout(document.tobytes(), page_indexes=[0])
+    assert result['page_slots'] == [0]
+"""
+            result = subprocess.run([sys.executable, '-c', script],
                                     cwd=root, capture_output=True, text=True,
                                     env={**__import__('os').environ, 'PYTHONPATH': str(root)})
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -154,7 +168,7 @@ class ProjectionBaseCompatibilityTests(unittest.TestCase):
                 (package / 'services').mkdir()
                 # Even a services path containing the correct current files is
                 # forbidden as an image fallback; only checkout mode permits it.
-                for filename in ('pdf_layout_optimizer.py', 'pdf_to_plt.py', 'pdf_metadata.py'):
+                for filename in ('pdf_layout_optimizer.py', 'pdf_to_plt.py', 'pdf_metadata.py', 'pdf_preflight.py'):
                     shutil.copy2(Path(runtime.pdf.__file__).parent / filename, package / 'services' / filename)
                 if incomplete:
                     (root / 'Dockerfile.projection').write_text('# checkout marker')
@@ -195,7 +209,7 @@ def run_assembled(base_root, candidate_root):
                 shutil.copy2(candidate_root / name, target / Path(name).name)
         # The four helper overlays already exist in the PR being repaired.
         # This fix may add private sources, but must change none of the legacy
-        # sixteen files relative to that original COPY assembly.
+        # files relative to that original COPY assembly.
         for name, digest in prior_pr.items():
             if hashlib.sha256((staged / name).read_bytes()).hexdigest() != digest:
                 raise AssertionError(f'COPY overwrote legacy module: {name}')

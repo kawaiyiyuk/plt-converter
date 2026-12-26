@@ -19,7 +19,7 @@ from flask import current_app, has_app_context
 from redis import Redis
 from redis.exceptions import RedisError
 from .projection_store import FIELDS, Policy, Store, ProjectionRejected
-from .projection_pdf_runtime import optimize_pdf_layout, load_fitz
+from .projection_pdf_runtime import geometry, optimize_pdf_layout, load_fitz
 from .projection_page_filter import normalize_selection, selection_details
 
 QUEUE_NAME = 'pdf-projection-layout'
@@ -103,7 +103,7 @@ def _integer(value, name):
         raise ValueError(f'{name} 必须为整数') from error
 
 
-def build_layout(pages, rows, columns, order, crop, page_slots=None, source='manual', included_page_indexes=None, source_rects_mm=None):
+def build_layout(pages, rows, columns, order, crop, page_slots=None, source='manual', included_page_indexes=None, source_rects_mm=None, *, page_crop_margins_mm=None, preserve_outer_edges=False):
     indexes = normalize_selection(included_page_indexes, len(pages))
     selected_pages = [pages[index] for index in indexes]
     rows, columns = _integer(rows, '行数'), _integer(columns, '列数')
@@ -129,6 +129,9 @@ def build_layout(pages, rows, columns, order, crop, page_slots=None, source='man
         slots = [None if value is None else _integer(value, '页面索引') for value in page_slots]
     if sorted(index for index in slots if index is not None) != indexes:
         raise ValueError('每个参与拼版的页面必须出现且仅出现一次，不能遗漏、重复或越界')
+    if page_crop_margins_mm is not None:
+        return _build_per_page_layout(pages, rows, columns, order, slots, indexes,
+                                      margins, source, page_crop_margins_mm, preserve_outer_edges)
     visible_sizes = {}
     rectangles = {}
     if source_rects_mm is not None:
@@ -160,32 +163,75 @@ def build_layout(pages, rows, columns, order, crop, page_slots=None, source='man
         if not math.isfinite(width) or not math.isfinite(height) or width < 1 - 1e-9 or height < 1 - 1e-9:
             raise ValueError(f"第 {page['index'] + 1} 页裁边后必须至少保留 1mm × 1mm")
         visible_sizes[page['index']] = (width, height)
-    occupied = []
-    column_widths, row_heights = [0.0] * columns, [0.0] * rows
-    for slot, index in enumerate(slots):
-        row, column = divmod(slot, columns) if order == 'row' else (slot % rows, slot // rows)
-        if index is not None:
-            width, height = visible_sizes[index]
-            column_widths[column] = max(column_widths[column], width)
-            row_heights[row] = max(row_heights[row], height)
-            occupied.append((index, row, column, width, height))
-    # Empty rows/columns retain a real blank cell instead of silently collapsing.
-    fallback_width = max(width for width, _ in visible_sizes.values())
-    fallback_height = max(height for _, height in visible_sizes.values())
-    column_widths = [width or fallback_width for width in column_widths]
-    row_heights = [height or fallback_height for height in row_heights]
-    width, height = sum(column_widths), sum(row_heights)
+    page_cells = {
+        index: (divmod(slot, columns) if order == 'row' else (slot % rows, slot // rows))
+        for slot, index in enumerate(slots) if index is not None
+    }
+    grid = geometry.build_fit_cropped_geometry(page_cells, visible_sizes, rows, columns)
+    width, height = grid['width'], grid['height']
     if not all(math.isfinite(value) and 0 < value < 3.4e38 for value in (width, height)):
         raise ValueError('拼版尺寸超出 PDF 渲染器数值范围')
-    placements = [{'page_index': index, 'x_mm': sum(column_widths[:column]),
-                   'y_mm': sum(row_heights[:row]), 'width_mm': page_width,
-                   'height_mm': page_height,
-                   **({'source_x_mm':rectangles[index]['x_mm'],'source_y_mm':rectangles[index]['y_mm']} if index in rectangles else {})}
-                  for index, row, column, page_width, page_height in occupied]
+    placements = [
+        {'page_index': index, 'x_mm': offset[0], 'y_mm': grid['row_tops'][page_cells[index][0]],
+         'width_mm': visible_sizes[index][0], 'height_mm': visible_sizes[index][1],
+         **({'source_x_mm': rectangles[index]['x_mm'], 'source_y_mm': rectangles[index]['y_mm']}
+            if index in rectangles else {})}
+        for index, offset in grid['offsets'].items()
+    ]
     return {'rows': rows, 'columns': columns, 'order': order, 'page_slots': slots,
             'crop_margins_mm': margins, 'width_mm': width, 'height_mm': height,
             'source': source, 'placements': placements, 'included_page_indexes':indexes,
             **({'source_rects_mm':source_rects_mm} if source_rects_mm is not None else {})}
+
+
+def _build_per_page_layout(pages, rows, columns, order, slots, indexes, margins, source,
+                           page_crop_margins_mm, preserve_outer_edges):
+    from .projection_pdf_runtime import pdf
+    per_page = pdf.parse_page_crop_margins(page_crop_margins_mm)
+    if not per_page or set(per_page) != {str(index) for index in indexes}:
+        raise ValueError('逐页裁边必须且只能包含全部参与页面')
+    if not preserve_outer_edges:
+        raise ValueError('缺少逐页源框')
+    # Same left/bottom anchors as the PLT converter. Projection emits top-down
+    # coordinates, but keeps the same offsets and canvas bounds.
+    positions = {
+        index: pdf.page_index_to_cell(slot, rows, columns, order)
+        for slot, index in enumerate(slots) if index is not None
+    }
+    occupied = set(positions.values())
+    full = {}
+    visible = {}
+    extensions = {}
+    for index, (row, col) in positions.items():
+        page = pages[index]
+        width, height = float(page['width_mm']), float(page['height_mm'])
+        requested = per_page[str(index)]
+        base_width = width - requested['left'] - requested['right']
+        base_height = height - requested['top'] - requested['bottom']
+        if min(base_width, base_height) < 1 - 1e-9:
+            raise ValueError(f'第 {index + 1} 页裁边后必须至少保留 1mm × 1mm')
+        applied = geometry.crop_at_shared_edges(requested, row, col, occupied)
+        full[index] = (base_width, base_height)
+        visible[index] = (applied['left'], applied['top'],
+                          width - applied['left'] - applied['right'],
+                          height - applied['top'] - applied['bottom'])
+        extensions[index] = (requested['left'] - applied['left'], requested['bottom'] - applied['bottom'])
+    tile_w, tile_h = (max(size[axis] for size in full.values()) for axis in range(2))
+    offsets = pdf.layout_page_offsets(positions, rows, tile_w, tile_h, 0, extensions)
+    min_x = min(0, min(x for x, y in offsets.values()))
+    min_y = min(0, min(y for x, y in offsets.values()))
+    max_x = max(columns * tile_w, max(offsets[i][0] + v[2] for i, v in visible.items()))
+    max_y = max(rows * tile_h, max(offsets[i][1] + v[3] for i, v in visible.items()))
+    placements = [
+        {'page_index': i, 'x_mm': offsets[i][0] - min_x,
+         'y_mm': max_y - (offsets[i][1] + h),
+         'source_x_mm': x, 'source_y_mm': y, 'width_mm': w, 'height_mm': h}
+        for i, (x, y, w, h) in visible.items()
+    ]
+    return {'rows': rows, 'columns': columns, 'order': order, 'page_slots': slots,
+            'crop_margins_mm': margins, 'width_mm': max_x - min_x, 'height_mm': max_y - min_y,
+            'source': source, 'placements': placements, 'included_page_indexes': indexes,
+            'page_crop_margins_mm': per_page, 'preserve_outer_edges': True}
 
 
 def public_layout(layout):
@@ -219,8 +265,15 @@ def analyze_source(source, mode, embedded, included_page_indexes=None):
             if document.metadata.get('subject'):
                 document.set_metadata({**document.metadata, 'subject': ''})
                 source = document.tobytes()
+    from .projection_pdf_runtime import shared_layout
     from .projection_numbered_layout import numbered_suggestion
-    numbered = numbered_suggestion(source,included_page_indexes)
+    fitz = load_fitz()
+    with fitz.open(stream=source, filetype='pdf') as document:
+        indexes = shared_layout.engine.normalize_pdf_page_indexes(included_page_indexes, len(document))
+        shared = shared_layout.verified_stitch_suggestion(document, indexes, fitz)
+    if shared is not None:
+        return shared
+    numbered = numbered_suggestion(source, included_page_indexes)
     if numbered is not None:
         return numbered
     return (optimize_pdf_layout(source) if included_page_indexes is None else
@@ -260,7 +313,9 @@ def execute_layout_analysis(document_id, owner, root_path, analysis_id, mode, co
         else:
             layout = build_layout(meta['pages'],suggestion['rows'],suggestion['columns'],suggestion['order'],
                                   suggestion.get('crop_margins_mm') or {},suggestion['page_slots'],
-                                  suggestion.get('source') or 'vector_seams', indexes, suggestion.get('source_rects_mm'))
+                                  suggestion.get('source') or 'vector_seams', indexes, suggestion.get('source_rects_mm'),
+                                  page_crop_margins_mm=(None if suggestion.get('source_rects_mm') else suggestion.get('page_crop_margins_mm')),
+                                  preserve_outer_edges=suggestion.get('preserve_outer_edges', False))
             layout.update(selection_details(meta,indexes))
             result = {'status':'ready','suggestion':{**public_layout(layout),
                       'confidence':suggestion['confidence'],'confidence_score':suggestion.get('confidence_score')}}

@@ -647,7 +647,9 @@ def validate_pdf_complexity(document, *, preflight=None, fitz=None, independent_
             # builds workbench thumbnails and does not need this dependency.
             from .pdf_preflight import page_preflight
             drawings = native_clip_drawings(page, read_drawings)
-        if preflight is None:
+        if independent_tool:
+            total_drawings += _count_page_drawings(page, drawings, fitz)
+        elif preflight is None:
             total_drawings += len(drawings)
         else:
             total_drawings += sum(d.get('type') not in ('clip', 'group') for d in drawings)
@@ -657,6 +659,51 @@ def validate_pdf_complexity(document, *, preflight=None, fitz=None, independent_
             preflight.append(page_preflight(page, drawings, fitz, output_segment_limit(),
                                             independent_tool=independent_tool))
         del drawings
+
+
+def _count_page_drawings(page, drawings, fitz):
+    """仅给 PDF 转 PLT 计算容量，不修改原绘图顺序、裁框和输出几何。"""
+    width, height = page.rect.width, page.rect.height
+    if getattr(page, 'rotation', 0) in (90, 270):
+        # MuPDF 返回的绘图与笔画边界都在未旋转的页面物理坐标。
+        width, height = height, width
+    painted = None
+    stroke_bounds = None
+    read_bounds = getattr(page, 'get_bboxlog', None)
+
+    def outside_page(bounds):
+        if bounds is None or len(bounds) != 4 or not all(map(math.isfinite, bounds)):
+            return False
+        x0, y0, x1, y1 = bounds
+        if x0 > x1 or y0 > y1:
+            return False
+        # 相切、横竖零高宽、裁边附近坐标均保留。
+        return (x1 < -CROP_ROUNDING_PT or y1 < -CROP_ROUNDING_PT
+                or x0 > width + CROP_ROUNDING_PT or y0 > height + CROP_ROUNDING_PT)
+
+    count = 0
+    for index, drawing in enumerate(drawings):
+        kind = drawing.get('type')
+        if kind in ('clip', 'group'):
+            continue
+        count += 1
+        if not outside_page(drawing.get('rect')):
+            continue
+        if kind == 'f':
+            count -= 1
+        elif kind in ('s', 'fs') and read_bounds:
+            if painted is None:
+                try:
+                    painted = read_bounds()
+                except (AttributeError, TypeError, ValueError, RuntimeError):
+                    painted = ()
+            if stroke_bounds is None:
+                from .pdf_page_budget import conservative_stroke_bounds
+
+                stroke_bounds = conservative_stroke_bounds(page, drawings, fitz, painted)
+            if outside_page(stroke_bounds.get(index)):
+                count -= 1
+    return count
 
 
 def parse_crop_margins(options):

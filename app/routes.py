@@ -61,6 +61,7 @@ ALLOWED_EXTENSIONS = {'plt', 'hpgl', 'txt'}
 # A transport suffix alone is never evidence of a drawing.
 TEMP_UPLOAD_EXTENSIONS = {'', 'tmp', 'temp', 'bin', 'dat', 'file', 'unknown', 'wxfile'}
 PDF_ALLOWED_EXTENSIONS = {'pdf'}
+PDF_TO_PLT_UPLOAD_ENDPOINTS = {'pdf.preview_pdf', 'pdf.create_pdf_to_plt_job'}
 
 
 def conversion_request_id():
@@ -253,6 +254,9 @@ def redis_unavailable(_error):
 def enforce_upload_entry_limits():
     if request.method != 'POST':
         return None
+    if request.endpoint in PDF_TO_PLT_UPLOAD_ENDPOINTS:
+        # 解析 multipart 前只为 PDF 转 PLT 的当前请求使用专属上限。
+        request.max_content_length = current_app.config['PDF_TO_PLT_MAX_CONTENT_LENGTH']
     try:
         enforce_upload_limits()
     except RedisError as error:
@@ -260,6 +264,14 @@ def enforce_upload_entry_limits():
     except QueueRejected as error:
         return queue_error(error)
     return None
+
+
+def upload_too_large(_error=None):
+    if request.endpoint in PDF_TO_PLT_UPLOAD_ENDPOINTS:
+        limit = f"{current_app.config['PDF_TO_PLT_MAX_UPLOAD_MB']} MiB"
+    else:
+        limit = f"{current_app.config['PLT_MAX_UPLOAD_MB']}MB"
+    return jsonify({'error': f'上传文件不能超过 {limit}'}), 413
 
 
 plt_bp.before_request(enforce_upload_entry_limits)
@@ -506,7 +518,7 @@ def download_pdf(job_id):
 
 @pdf_bp.get('/preview/limits')
 def pdf_preview_limits():
-    response = jsonify({'max_upload_bytes': int(current_app.config['PLT_MAX_UPLOAD_BYTES'])})
+    response = jsonify({'max_upload_bytes': current_app.config['PDF_TO_PLT_MAX_UPLOAD_BYTES']})
     response.cache_control.no_store = True
     return response
 
@@ -636,8 +648,8 @@ def create_pdf_to_plt_job():
                 return jsonify({'code': 'preview_source_unavailable',
                                 'error': '原预览文件不可用，请重新上传 PDF'}), 404
             source_filename, source = stored
-            if len(source) > current_app.config['PLT_MAX_UPLOAD_BYTES']:
-                return jsonify({'error': f"上传文件不能超过 {current_app.config['PLT_MAX_UPLOAD_MB']}MB"}), 413
+            if len(source) > current_app.config['PDF_TO_PLT_MAX_UPLOAD_BYTES']:
+                return upload_too_large()
         else:
             validation_error = validate_pdf_upload(uploaded)
             if validation_error:
@@ -1271,7 +1283,9 @@ def validate_pdf_upload(uploaded):
 
 
 def validate_uploaded_file_size(uploaded):
-    maximum_bytes = int(current_app.config['PLT_MAX_UPLOAD_BYTES'])
+    maximum_key = ('PDF_TO_PLT_MAX_UPLOAD_BYTES' if request.endpoint in PDF_TO_PLT_UPLOAD_ENDPOINTS
+                   else 'PLT_MAX_UPLOAD_BYTES')
+    maximum_bytes = int(current_app.config[maximum_key])
     try:
         position = uploaded.stream.tell()
         uploaded.stream.seek(0, os.SEEK_END)
@@ -1280,8 +1294,7 @@ def validate_uploaded_file_size(uploaded):
     except (AttributeError, OSError, ValueError):
         return None
     if size > maximum_bytes:
-        maximum_mb = int(current_app.config['PLT_MAX_UPLOAD_MB'])
-        return jsonify({'error': f'上传文件不能超过 {maximum_mb}MB'}), 413
+        return upload_too_large()
     return None
 
 

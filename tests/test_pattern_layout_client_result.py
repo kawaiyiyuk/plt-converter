@@ -173,12 +173,21 @@ class ClientResultHttpTests(unittest.TestCase):
 
     def headers(self):return {'Authorization':'Bearer local-test-only','X-Pattern-Layout-Owner':'owner-1'}
 
-    def submit(self,client,payload,key=None):
+    def submit(self,client,payload,key=None,*,form_mode=None):
         headers=self.headers()
         if key is not None:headers={**headers,'X-Idempotency-Key':key}
-        return client.post('/internal/pattern-layout/client-results',headers=headers,
-                           data={'file':(io.BytesIO(SOURCE),'fixture.plt'),
-                                 'result':(io.BytesIO(gzip.compress(json.dumps(payload,ensure_ascii=False).encode())),'result.json.gz')})
+        fields = {'file': (io.BytesIO(SOURCE), 'fixture.plt'),
+                  'result': (io.BytesIO(gzip.compress(json.dumps(payload, ensure_ascii=False).encode())),
+                             'result.json.gz')}
+        if form_mode is not None:
+            fields['recognition_mode'] = form_mode
+        return client.post('/internal/pattern-layout/client-results', headers=headers, data=fields)
+
+    def browser_payload(self, mode='strict'):
+        result = recognize_with_variants(SOURCE, 'fixture.plt', recognition_mode=mode)
+        payload = payload_from(result, 'fixture.plt')
+        payload['source']['recognition_mode'] = mode
+        return payload
 
     def run_with_budget(self,payload,maximum,key):
         self.policy['PATTERN_LAYOUT_MAX_RESULT_BYTES']=str(maximum)
@@ -195,7 +204,7 @@ class ClientResultHttpTests(unittest.TestCase):
         return sum(path.stat().st_size for path in folder.rglob('*') if path.is_file() and path.name not in ('source.plt','client-result.json'))
 
     def test_result_budget_ignores_source_and_client_result_bytes(self):
-        result=recognize_with_variants(SOURCE,'fixture.plt');payload=payload_from(result,'fixture.plt')
+        payload = self.browser_payload()
         client_result_bytes=len(json.dumps(payload,ensure_ascii=False).encode())
         loose,folder=self.run_with_budget(payload,32*1024*1024,'loose')
         self.assertEqual(loose['status'],'done')
@@ -207,7 +216,7 @@ class ClientResultHttpTests(unittest.TestCase):
         self.assertEqual(tight['status'],'done')
 
     def test_result_budget_below_artifacts_still_fails(self):
-        result=recognize_with_variants(SOURCE,'fixture.plt');payload=payload_from(result,'fixture.plt')
+        payload = self.browser_payload()
         loose,folder=self.run_with_budget(payload,32*1024*1024,'loose')
         self.assertEqual(loose['status'],'done')
         artifact=self.artifact_bytes(folder)
@@ -218,7 +227,7 @@ class ClientResultHttpTests(unittest.TestCase):
         self.assertEqual(tight['error_code'],'result_storage_budget_exceeded')
 
     def test_http_client_result_runs_and_serves_archive_with_raw_client_audit(self):
-        result=recognize_with_variants(SOURCE,'fixture.plt');payload=payload_from(result,'fixture.plt')
+        payload = self.browser_payload()
         with patch.dict(os.environ,{**self.policy,'PATTERN_LAYOUT_SERVICE_KEY':'local-test-only'}):
             app=create_app();client=app.test_client()
             try:
@@ -231,6 +240,7 @@ class ClientResultHttpTests(unittest.TestCase):
                 identifier=response.json['id'];queue=app.extensions['pattern_layout_queue'];queue.futures[identifier].result(timeout=30)
                 status=client.get('/internal/pattern-layout/jobs/'+identifier,headers=self.headers())
                 self.assertEqual(status.json['status'],'done')
+                self.assertEqual(status.json['result']['source']['recognition_mode'], 'strict')
                 candidate_id=status.json['result']['pieces'][0]['id']
                 resource=client.get('/internal/pattern-layout/jobs/'+identifier+'/candidates/'+candidate_id,headers=self.headers())
                 self.assertEqual(resource.status_code,200)
@@ -268,8 +278,49 @@ class ClientResultHttpTests(unittest.TestCase):
                     app_json.loads.assert_not_called()
             finally:app.extensions['pattern_layout_executor'].shutdown(wait=True,cancel_futures=True)
 
+    def test_recognition_modes_reject_conflicts_and_keep_queue_identity(self):
+        payload = self.browser_payload('relaxed')
+        missing = copy.deepcopy(payload)
+        del missing['source']['recognition_mode']
+        with patch.dict(os.environ, {**self.policy, 'PATTERN_LAYOUT_SERVICE_KEY': 'local-test-only'}):
+            app = create_app()
+            self.addCleanup(app.extensions['pattern_layout_executor'].shutdown, wait=True, cancel_futures=True)
+            client = app.test_client()
+            for invalid in (self.submit(client, missing), self.submit(client, payload, form_mode='strict')):
+                self.assertEqual(invalid.status_code, 400)
+                self.assertEqual(invalid.json['error_code'], 'client_result_invalid')
+
+            def recognize(mode=None, key=None):
+                headers = self.headers()
+                if key is not None:
+                    headers['X-Idempotency-Key'] = key
+                fields = {'file': (io.BytesIO(SOURCE), 'fixture.plt')}
+                if mode is not None:
+                    fields['recognition_mode'] = mode
+                return client.post('/internal/pattern-layout/jobs', headers=headers, data=fields)
+
+            strict = recognize(key='same-attachment')
+            relaxed = recognize('relaxed')
+            browser = self.submit(client, payload, form_mode='relaxed')
+            replay = recognize('strict', key='same-attachment')
+            conflict = recognize('relaxed', key='same-attachment')
+            self.assertEqual(conflict.status_code, 409)
+            self.assertEqual(replay.status_code, 202)
+            self.assertEqual(replay.json['id'], strict.json['id'])
+            identifiers = set()
+            queue = app.extensions['pattern_layout_queue']
+            for response, expected in ((strict, 'strict'), (relaxed, 'relaxed'), (browser, 'relaxed')):
+                self.assertEqual(response.status_code, 202)
+                identifier = response.json['id']
+                identifiers.add(identifier)
+                queue.futures[identifier].result(timeout=30)
+                result = client.get('/internal/pattern-layout/jobs/' + identifier, headers=self.headers())
+                self.assertEqual(result.json['status'], 'done')
+                self.assertEqual(result.json['result']['source']['recognition_mode'], expected)
+            self.assertEqual(len(identifiers), 3)
+
     def test_http_different_payload_is_not_reused(self):
-        result=recognize_with_variants(SOURCE,'fixture.plt');first=payload_from(result,'fixture.plt')
+        first = self.browser_payload()
         second=copy.deepcopy(first);second['source']['name']='another-name.plt'
         with patch.dict(os.environ,{**self.policy,'PATTERN_LAYOUT_SERVICE_KEY':'local-test-only'}):
             app=create_app();client=app.test_client();queue=app.extensions['pattern_layout_queue']

@@ -58,7 +58,7 @@ class PdfPreflightTest(unittest.TestCase):
 
 
     def test_active_file_size_limit_uses_server_config_without_upload_or_account(self):
-        with patch.dict(os.environ, {'PLT_MAX_UPLOAD_MB': '7'}):
+        with patch.dict(os.environ, {'PLT_MAX_UPLOAD_MB': '20', 'PDF_TO_PLT_MAX_UPLOAD_MB': '7'}):
             client = create_app().test_client()
             response = client.get('/api/v1/pdf/preview/limits')
             self.assertEqual(response.get_json(), {'max_upload_bytes': 7 * 1024**2})

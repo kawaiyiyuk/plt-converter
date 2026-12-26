@@ -533,7 +533,9 @@ class SceneHttpTests(unittest.TestCase):
 
     def test_projector_image_copy_allowlist_includes_both_scene_modules(self):
         dockerfile=(Path(__file__).resolve().parents[1]/'Dockerfile.projection').read_text()
-        app_copy=[line.split() for line in dockerfile.splitlines() if line.startswith('COPY app/__init__.py ')][0]
+        app_copy = next(line.split() for line in dockerfile.splitlines()
+                        if line.startswith('COPY app/projection.py '))
+        self.assertNotIn('app/__init__.py', app_copy)
         self.assertIn('app/projection_scene.py',app_copy)
         self.assertIn('app/projection_scene_store.py',app_copy)
         self.assertEqual(app_copy[-1],'./app/')

@@ -21,7 +21,8 @@ def _load_package():
         if not (app_folder.parent / 'Dockerfile.projection').is_file():
             raise RuntimeError('projection private PDF runtime is missing')
         folder = app_folder / 'services'
-    required = ('pdf_layout_optimizer.py', 'pdf_to_plt.py', 'pdf_metadata.py')
+    required = ('pdf_layout_optimizer.py', 'pdf_to_plt.py', 'pdf_metadata.py', 'pdf_preflight.py', 'pdf_shared_layout.py', 'pdf_registered_layout.py',
+                'pdf_simple_layout.py', 'pdf_print_frame.py', 'pdf_tile_geometry.py')
     if not all((folder / name).is_file() for name in required):
         raise RuntimeError('projection private PDF runtime is incomplete')
     name = __package__ + '._projection_pdf'
@@ -46,3 +47,6 @@ open_pdf_document = pdf.open_pdf_document
 read_pdf_layout_metadata_from_document = pdf.read_pdf_layout_metadata_from_document
 validate_pdf_complexity = pdf.validate_pdf_complexity
 optimize_pdf_layout = engine.optimize_pdf_layout
+
+shared_layout = import_module(_package + '.pdf_shared_layout')
+geometry = import_module(_package + '.pdf_tile_geometry')
