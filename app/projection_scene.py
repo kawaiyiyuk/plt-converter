@@ -477,6 +477,26 @@ def inspect_scene_semantics(page):
     """
     pymupdf=_load_pymupdf()
     m=pymupdf.mupdf
+    # Only zero-width strokes and knockout groups need their full geometry
+    # matched to particular occurrences in the SVG. On ordinary CAD exports,
+    # Python walking millions of coordinates here can exhaust the render lease.
+    class GeometryCheck(m.FzDevice2):
+        def __init__(self):
+            super().__init__()
+            self.needed = False
+            self.use_virtual_stroke_path()
+            self.use_virtual_begin_group()
+
+        def stroke_path(self, ctx, path, stroke, *args):
+            if stroke.linewidth == 0:
+                self.needed = True
+
+        def begin_group(self, ctx, area, cs, isolated, knockout, blendmode, alpha):
+            if knockout:
+                self.needed = True
+
+    check = GeometryCheck()
+    m.fz_run_page(page.this, check, m.FzMatrix(), m.FzCookie())
     class Probe(m.FzDevice2):
         def __init__(self):
             super().__init__();self.unsupported=set();self.sampling={};self.failure=None;self.use_virtual_fill_shade();self.use_virtual_begin_tile();self.use_virtual_fill_image();self.use_virtual_fill_image_mask();self.use_virtual_clip_image_mask();self.use_virtual_begin_group();self.use_virtual_end_group();self.use_virtual_begin_mask();self.use_virtual_end_mask();self.use_virtual_fill_path();self.use_virtual_stroke_path();self.use_virtual_fill_text();self.use_virtual_stroke_text();self.use_virtual_clip_stroke_path();self.use_virtual_clip_stroke_text();self.groups=[];self.knockout_pairs=[];self.pair_counts={};self.previous_paint=None;self.hairlines=[];self.stroke_counts={};self.phase='contents'
@@ -489,7 +509,7 @@ def inspect_scene_semantics(page):
             except Exception as error:self.failure=error
         def paint(self,kind,alpha,path=None,ctm=None,extra=False):
             signature=None
-            if path is not None:signature=source_path_signature(path,ctm)
+            if path is not None and check.needed:signature=source_path_signature(path,ctm)
             ordinal=None
             if kind=='stroke' and self.previous_paint==('fill',signature):
                 ordinal=self.pair_counts.get(signature,0);self.pair_counts[signature]=ordinal+1
@@ -553,7 +573,7 @@ def inspect_scene_semantics(page):
     if probe.unsupported:raise SceneUnsupported('source paint unsupported without raster degradation: '+', '.join(sorted(probe.unsupported)))
     return probe.sampling,probe.knockout_pairs,probe.pair_counts,probe.hairlines,probe.stroke_counts
 
-def export_scene(source,layout):
+def export_scene(source,layout, *, consume_page=None):
     """Serialize only pages placed by the already-decided existing layout."""
     pymupdf=_load_pymupdf()
     if not isinstance(source,bytes):raise TypeError('source must be original PDF bytes')
@@ -571,6 +591,12 @@ def export_scene(source,layout):
     pages={};assets={};seen_indexes=set();seen_rects=[]
     # Roundoff allowance only: the current layout is computed in binary floats.
     tolerance_mm=1e-6
+    used_assets=set()
+    def collect(node):
+        if node['type']=='image':used_assets.add(node['assetId'])
+        for child in node.get('children',[]):collect(child)
+        if node.get('mask'):collect(node['mask']['tree'])
+        for level in node.get('imageLevels',[]):collect(level['tree'])
     with pymupdf.open(stream=source,filetype='pdf') as document:
         for placement in placements:
             if set(placement)-{'page_index','x_mm','y_mm','width_mm','height_mm','source_x_mm','source_y_mm'}:raise SceneUnsupported('layout: unknown placement fields')
@@ -591,20 +617,18 @@ def export_scene(source,layout):
             page=document[index]
             sx=finite(placement.get('source_x_mm',crop['left']));sy=finite(placement.get('source_y_mm',crop['top']))
             if sx+width>page.rect.width/PT_PER_MM+tolerance_mm or sy+height>page.rect.height/PT_PER_MM+tolerance_mm:raise SceneUnsupported(f'layout: page {index} source crop outside page')
-            if str(index) not in pages:
-                try:
-                    sampling,knockouts,pair_counts,hairlines,stroke_counts=inspect_scene_semantics(page)
-                    pages[str(index)]=export_svg(page.get_svg_image(text_as_path=True),assets,sampling)
-                    apply_knockout_pairs(pages[str(index)],knockouts,pair_counts)
-                    apply_hairlines(pages[str(index)],hairlines,stroke_counts)
-                except SceneUnsupported as e:raise SceneUnsupported(f'page {index}: {e}') from e
-    used_assets=set()
-    def collect(node):
-        if node['type']=='image':used_assets.add(node['assetId'])
-        for child in node.get('children',[]):collect(child)
-        if node.get('mask'):collect(node['mask']['tree'])
-        for level in node.get('imageLevels',[]):collect(level['tree'])
-    for page in pages.values():collect(page['tree'])
+            try:
+                sampling,knockouts,pair_counts,hairlines,stroke_counts=inspect_scene_semantics(page)
+                exported=export_svg(page.get_svg_image(text_as_path=True),assets,sampling)
+                apply_knockout_pairs(exported,knockouts,pair_counts)
+                apply_hairlines(exported,hairlines,stroke_counts)
+            except SceneUnsupported as e:raise SceneUnsupported(f'page {index}: {e}') from e
+            collect(exported['tree'])
+            if consume_page is None:
+                pages[str(index)] = exported
+            else:
+                consume_page(str(index), exported)
+            del exported
     assets={key:value for key,value in assets.items() if key in used_assets}
     return dict(version=1,units='pt',mm_per_pt=25.4/72,source_sha256=hashlib.sha256(source).hexdigest(),width_mm=layout['width_mm'],height_mm=layout['height_mm'],placements=placements,crop_margins_mm=crop,pages=pages,assets=assets)
 
@@ -616,19 +640,63 @@ def export_scene_bundle(source,layout,output_path,maximum_bytes):
     """
     if isinstance(maximum_bytes,bool) or not isinstance(maximum_bytes,int) or maximum_bytes<=0:raise ValueError('maximum_bytes must be positive integer')
     output=check_output_path(output_path,[])
-    scene=export_scene(source,layout);files={}
+    def encode(value):
+        return json.dumps(value,ensure_ascii=False,separators=(',',':'),
+                          allow_nan=False,sort_keys=True).encode()
+
+    # Retain compact serialized pages only. Keep the v1 JSON byte-for-byte
+    # canonical, including lexicographic ordering of the page-index strings.
+    pages = {}
+    page_bytes = 0
+    def consume_page(key, page):
+        nonlocal page_bytes
+        data = encode(page)
+        page_bytes += len(data)
+        if page_bytes > maximum_bytes:
+            raise SceneUnsupported('scene bundle exceeds derived byte budget')
+        pages[key] = data
+
+    scene = export_scene(source, layout, consume_page=consume_page)
+    files = {}
     for asset in scene['assets'].values():
-        payload=base64.b64decode(asset.pop('data').split(',',1)[1],validate=True)
-        files[asset['path']]=payload
-    serialized=json.dumps(scene,ensure_ascii=False,separators=(',',':'),allow_nan=False,sort_keys=True).encode()
-    files['scene.json']=serialized
-    unpacked=sum(map(len,files.values()))
-    if unpacked>maximum_bytes:raise SceneUnsupported('scene bundle exceeds derived byte budget')
+        files[asset['path']] = base64.b64decode(asset.pop('data').split(',',1)[1],validate=True)
+    unpacked = sum(map(len,files.values()))
+    digest = hashlib.sha256()
+    scene_bytes = 0
+
+    def write_json(stream, data):
+        nonlocal scene_bytes
+        scene_bytes += len(data)
+        if unpacked + scene_bytes > maximum_bytes:
+            raise SceneUnsupported('scene bundle exceeds derived byte budget')
+        digest.update(data)
+        stream.write(data)
+
+    def entry(name):
+        info = zipfile.ZipInfo(name, date_time=(1980,1,1,0,0,0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o100600 << 16
+        info.create_system = 3
+        return info
+
     buffer=io.BytesIO()
     with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
         for name in sorted(files):
-            entry=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0));entry.compress_type=zipfile.ZIP_DEFLATED;entry.external_attr=0o100600<<16;entry.create_system=3
-            archive.writestr(entry,files[name],compresslevel=6)
+            archive.writestr(entry(name),files[name])
+        with archive.open(entry('scene.json'), 'w') as stream:
+            write_json(stream, b'{')
+            for field_index, key in enumerate(sorted(scene)):
+                write_json(stream, (b',' if field_index else b'') + encode(key) + b':')
+                if key != 'pages':
+                    write_json(stream, encode(scene[key]))
+                    continue
+                write_json(stream, b'{')
+                for index, page_key in enumerate(sorted(pages)):
+                    write_json(stream, (b',' if index else b'') + encode(page_key) + b':')
+                    write_json(stream, pages[page_key])
+                write_json(stream, b'}')
+            write_json(stream, b'}')
+    unpacked += scene_bytes
     payload=buffer.getvalue()
     if len(payload)>maximum_bytes:raise SceneUnsupported('scene bundle exceeds derived byte budget')
     try:
@@ -636,7 +704,7 @@ def export_scene_bundle(source,layout,output_path,maximum_bytes):
     except FileExistsError:raise
     except OSError:
         output.unlink(missing_ok=True);raise
-    return dict(sha256=hashlib.sha256(payload).hexdigest(),bytes=len(payload),unpacked_bytes=unpacked,scene_sha256=hashlib.sha256(serialized).hexdigest(),scene_bytes=len(serialized),source_sha256=scene['source_sha256'],assets=scene['assets'],page_count=len(scene['pages']),width_mm=scene['width_mm'],height_mm=scene['height_mm'])
+    return dict(sha256=hashlib.sha256(payload).hexdigest(),bytes=len(payload),unpacked_bytes=unpacked,scene_sha256=digest.hexdigest(),scene_bytes=scene_bytes,source_sha256=scene['source_sha256'],assets=scene['assets'],page_count=len(pages),width_mm=scene['width_mm'],height_mm=scene['height_mm'])
 
 def check_output_path(output, inputs):
     """Reject aliases and all existing outputs before doing expensive work.

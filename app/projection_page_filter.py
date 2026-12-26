@@ -293,6 +293,10 @@ def detect_page_filter(document):
     fitz = load_fitz()
     count=len(document)
     excluded=[]
+    from .projection_pdf_runtime import shared_layout
+    if shared_layout.detect_verified_cover(document, fitz):
+        return {'version':1,'included_page_indexes':list(range(1,count)),
+                'excluded_pages':[{'index':0,'reason':'cover','label':'封面或校准说明'}]}
     if count < 4:
         return {'version':1,'included_page_indexes':list(range(count)),'excluded_pages':[]}
     # Largest size cluster supplies context; neither small size nor images alone
