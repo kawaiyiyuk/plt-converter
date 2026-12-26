@@ -37,6 +37,7 @@ services:
     restart: unless-stopped
     environment:
       <<: *converter-environment
+      PDF_TO_PLT_MAX_UPLOAD_MB: ${PDF_TO_PLT_MAX_UPLOAD_MB:-40}
       PLT_METRICS_TOKEN: ${PLT_METRICS_TOKEN:?Set PLT_METRICS_TOKEN in /opt/plt-converter/.env.production}
     ports:
       - "127.0.0.1:8091:80"
