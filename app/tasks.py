@@ -176,12 +176,14 @@ def finalize_ready_conversion_job(job_id, connection=None):
             return record
         try:
             size = verified_conversion_result_size(record)
-        except ConversionResultReadError as error:
-            raise BillingRejected('暂时无法读取成品，请稍后重试', 503) from error
-        try:
+            if size and commit_successful_conversion_billing(record):
+                # 计次回执期间成品也可能消失。发布前仍用原任务的规则复核。
+                if verified_conversion_result_size(record) != size:
+                    size = 0
             if not size:
                 raise ValueError('转换结果文件不存在或不完整')
-            commit_successful_conversion_billing(record)
+        except ConversionResultReadError as error:
+            raise BillingRejected('暂时无法读取成品，请稍后重试', 503) from error
         except BillingRejected as error:
             if error.status_code >= 500:
                 raise

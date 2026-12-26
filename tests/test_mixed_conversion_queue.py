@@ -282,6 +282,70 @@ class MixedConversionQueueTest(unittest.TestCase):
         self.assertEqual(final['result_size_bytes'], output.stat().st_size)
         self.commit.assert_called_once_with(1, 'old-output', job_id, completed=True)
 
+    def test_missing_or_damaged_output_during_completion_ack_is_rolled_back(self):
+        for damage in ('missing', 'same-length'):
+            with self.subTest(damage=damage):
+                record = self.confirm(self.submit(request_id=damage))
+                job_id = record['job_id']
+                output = Path(record['input_path']).with_name('sample.pdf')
+
+                def commit_and_damage(*args, **kwargs):
+                    data = output.read_bytes()
+                    if damage == 'missing':
+                        output.unlink()
+                    else:
+                        output.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                    return True
+
+                self.commit.side_effect = commit_and_damage
+                self.assertIsNone(tasks.execute_job(job_id))
+                self.commit.assert_called_once_with(1, damage, job_id, completed=True)
+                self.release.assert_called_once_with(1, damage, job_id, rollback_completed=True)
+                failed = queue.load_job(job_id, self.redis)
+                self.assertEqual(failed['status'], 'failed')
+                self.assertTrue(failed['billing_released'])
+                self.assertEqual(tasks.reconcile_finalizing_jobs(self.redis), 0)
+                self.commit.reset_mock()
+                self.release.reset_mock()
+
+    def test_transient_output_error_during_completion_ack_keeps_one_billable_job(self):
+        record = self.confirm(self.submit(request_id='ack-read-error'))
+        job_id = record['job_id']
+        output = Path(record['input_path']).with_name('sample.pdf')
+        verified_completions = set()
+        counted_completions = []
+
+        def complete_once(user_id, request_id, completed_job_id, *, completed):
+            self.assertTrue(completed)
+            identity = (user_id, request_id, completed_job_id)
+            if identity not in verified_completions:
+                verified_completions.add(identity)
+                counted_completions.append(identity)
+            return {'success': True}
+
+        stat = Path.stat
+
+        def fail_read_after_ack(path, *args, **kwargs):
+            if path == output and counted_completions:
+                raise OSError(errno.EIO, 'temporary post-ack read failure')
+            return stat(path, *args, **kwargs)
+
+        self.commit.side_effect = complete_once
+        with patch.object(tasks, '_execute', wraps=tasks._execute) as render:
+            with patch.object(Path, 'stat', fail_read_after_ack):
+                tasks.execute_job(job_id)
+                saved = queue.load_job(job_id, self.redis)
+                self.assertEqual(saved['status'], 'finalizing')
+                self.assertEqual(saved['retry_count'], 0)
+                self.release.assert_not_called()
+                self.commit.assert_called_once_with(1, 'ack-read-error', job_id, completed=True)
+            self.assertEqual(tasks.reconcile_finalizing_jobs(self.redis), 1)
+            render.assert_called_once()
+        self.assertEqual(queue.load_job(job_id, self.redis)['status'], 'done')
+        self.assertEqual(counted_completions, [(1, 'ack-read-error', job_id)])
+        self.assertEqual(self.commit.call_count, 2)
+        self.release.assert_not_called()
+
     def test_work_horse_exit_during_retry_does_not_publish_half_written_attempt(self):
         record = self.confirm(self.submit())
         rq_queue = queue.conversion_queue(self.redis)
